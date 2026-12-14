@@ -90,7 +90,7 @@ import { startLicenseHeartbeat } from './services/license.service';
 import { logLicenseStatus } from './services/license-startup';
 import { reportManagedGithubConfiguration } from './services/managed-github-repository';
 import { mattermostService } from './services/mattermost';
-import { pingLicensesServer } from './services/ping';
+//import { pingLicensesServer } from './services/ping';
 import { posthog, PostHogEvent } from './services/posthog';
 import { ensureRecurring, registerJob, startScheduler, stopScheduler } from './services/scheduler.service';
 import { slackService } from './services/slack';
@@ -617,7 +617,7 @@ export const startServer = async (opts: { port: number; host: string }) => {
 	startWarehouseProvisioningReconciler();
 	void reportManagedGithubConfiguration();
 
-	void pingLicensesServer();
+	//void pingLicensesServer();
 	void seedSlackConfigFromEnv().then(() => slackService.startSocketModeForAllProjects());
 	void mattermostService.startForAllProjects();
 	void discordService.startForAllProjects();
