@@ -5,14 +5,19 @@ import type * as EnvModule from '../../src/env';
 import { createTestCaller } from '../helpers/trpc-caller';
 
 const mocks = vi.hoisted(() => ({
+	applyRecommendationToChanges: vi.fn(),
 	assertOrganizationCloudBillingAccess: vi.fn(),
 	assertProjectCloudBillingAccess: vi.fn(),
+	assertRepositoryEditable: vi.fn(),
+	createRecommendationPullRequest: vi.fn(),
+	getConfig: vi.fn(),
 	getFirstProjectAdminUserId: vi.fn(),
 	getLatestRun: vi.fn(),
 	getProjectAvailableModels: vi.fn(),
 	getProjectByUserId: vi.fn(),
 	getUserRoleInProject: vi.fn(),
 	runContextRecommendations: vi.fn(),
+	updateConfig: vi.fn(),
 }));
 
 vi.mock('../../src/auth', () => ({ getSession: vi.fn() }));
@@ -24,8 +29,10 @@ vi.mock('../../src/handlers/context-recommendations.handler', () => ({
 	ensureContextRecommendationsSchedule: vi.fn(),
 }));
 vi.mock('../../src/queries/context-recommendation.queries', () => ({
+	getConfig: mocks.getConfig,
 	getFirstProjectAdminUserId: mocks.getFirstProjectAdminUserId,
 	getLatestRun: mocks.getLatestRun,
+	updateConfig: mocks.updateConfig,
 }));
 vi.mock('../../src/queries/organization.queries', () => ({}));
 vi.mock('../../src/queries/project.queries', () => ({
@@ -35,6 +42,7 @@ vi.mock('../../src/queries/project.queries', () => ({
 vi.mock('../../src/queries/user.queries', () => ({}));
 vi.mock('../../src/services/agent', () => ({ agentService: { get: vi.fn() } }));
 vi.mock('../../src/services/cloud-billing-access.service', () => ({
+	resolveSeatedProjectRole: async (_project: unknown, _userId: string, role: unknown) => role,
 	assertOrganizationCloudBillingAccess: mocks.assertOrganizationCloudBillingAccess,
 	assertProjectCloudBillingAccess: mocks.assertProjectCloudBillingAccess,
 }));
@@ -42,8 +50,11 @@ vi.mock('../../src/services/context-pr.service', () => ({
 	ContextPullRequestInputError: class extends Error {},
 	ProviderNotConnectedError: class extends Error {},
 	createBatchRecommendationPullRequest: vi.fn(),
-	createRecommendationPullRequest: vi.fn(),
+	createRecommendationPullRequest: mocks.createRecommendationPullRequest,
 	resolveRecommendationRepo: vi.fn(),
+}));
+vi.mock('../../src/services/context-recommendation-apply.service', () => ({
+	applyRecommendationToChanges: mocks.applyRecommendationToChanges,
 }));
 vi.mock('../../src/services/context-recommendation-prompt', () => ({ buildAgentPrompt: vi.fn() }));
 vi.mock('../../src/services/context-recommendations.service', () => ({
@@ -52,6 +63,13 @@ vi.mock('../../src/services/context-recommendations.service', () => ({
 }));
 vi.mock('../../src/services/github', () => ({}));
 vi.mock('../../src/services/gitlab', () => ({}));
+vi.mock('../../src/services/managed-github-repository', () => ({
+	assertRepositoryEditable: mocks.assertRepositoryEditable,
+}));
+vi.mock('../../src/services/shared-github-token.service', () => ({ resolveRepositoryToken: vi.fn() }));
+vi.mock('../../src/services/user-group-llm-access.service', () => ({
+	getAvailableModelsForUser: mocks.getProjectAvailableModels,
+}));
 vi.mock('../../src/services/sso-group-mapping.service', () => ({
 	isOrganizationRoleMappingActive: vi.fn(),
 }));
@@ -68,6 +86,7 @@ const caller = createTestCaller(testRouter);
 describe('context recommendation routes', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		mocks.assertOrganizationCloudBillingAccess.mockResolvedValue(undefined);
 		mocks.getFirstProjectAdminUserId.mockResolvedValue('execution-user-id');
 		mocks.getLatestRun.mockResolvedValue(null);
 		mocks.getProjectAvailableModels.mockResolvedValue([]);
@@ -87,10 +106,35 @@ describe('context recommendation routes', () => {
 		expect(mocks.runContextRecommendations).not.toHaveBeenCalled();
 	});
 
+	it('never sends the saved GitHub access token to the browser', async () => {
+		mocks.getConfig.mockResolvedValue({
+			projectId: 'project-id',
+			frequency: 'daily',
+			encryptedGithubAccessToken: 'iv.tag.ct',
+		});
+
+		const config = await caller.contextRecommendation.getConfig();
+
+		expect(config).toEqual({ projectId: 'project-id', frequency: 'daily' });
+	});
+
+	it('removes the access token from a failed git command before returning its error', async () => {
+		mocks.createRecommendationPullRequest.mockRejectedValue(
+			new Error('Command failed: git clone https://x-access-token:ghp_secret@github.com/acme/context.git'),
+		);
+
+		await expect(caller.contextRecommendation.createPullRequest({ id: 'recommendation-id' })).rejects.toMatchObject(
+			{
+				code: 'INTERNAL_SERVER_ERROR',
+				message: 'Command failed: git clone https://***@github.com/acme/context.git',
+			},
+		);
+	});
+
 	it('lists models for the project', async () => {
 		await caller.contextRecommendation.listAvailableModels();
 
-		expect(mocks.getProjectAvailableModels).toHaveBeenCalledWith('project-id');
+		expect(mocks.getProjectAvailableModels).toHaveBeenCalledWith('project-id', 'user-id');
 	});
 
 	it('attributes manual runs to the user who triggered them', async () => {
@@ -106,6 +150,19 @@ describe('context recommendation routes', () => {
 		});
 	});
 
+	it('applies a recommendation in the changes of the user who asked', async () => {
+		mocks.getProjectByUserId.mockResolvedValue({ id: 'project-id', orgId: 'org-id', path: '/projects/shop' });
+
+		await caller.contextRecommendation.applyToChanges({ id: 'recommendation-id' });
+
+		expect(mocks.applyRecommendationToChanges).toHaveBeenCalledWith({
+			projectId: 'project-id',
+			projectFolder: '/projects/shop',
+			editor: expect.objectContaining({ id: 'user-id', name: 'Test User', email: 'user-id@example.com' }),
+			recommendationId: 'recommendation-id',
+		});
+	});
+
 	it('keeps reads available when billing access is restricted', async () => {
 		const latestRun = { id: 'run-id', status: 'completed' };
 		mocks.getLatestRun.mockResolvedValue(latestRun);
@@ -116,5 +173,17 @@ describe('context recommendation routes', () => {
 		await expect(caller.contextRecommendation.latestRun()).resolves.toEqual(latestRun);
 
 		expect(mocks.assertOrganizationCloudBillingAccess).not.toHaveBeenCalled();
+	});
+
+	it('refuses to change the repository of a nao-managed project', async () => {
+		mocks.getProjectByUserId.mockResolvedValue({ id: 'project-id', orgId: 'org-id', path: '/projects/managed' });
+		mocks.assertRepositoryEditable.mockRejectedValue(new TRPCError({ code: 'FORBIDDEN', message: 'Managed' }));
+
+		await expect(
+			caller.contextRecommendation.setRepo({ repoFullName: 'someone/repo', provider: 'github' }),
+		).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+		expect(mocks.assertRepositoryEditable).toHaveBeenCalledWith('/projects/managed');
+		expect(mocks.updateConfig).not.toHaveBeenCalled();
 	});
 });

@@ -1,4 +1,5 @@
-import { isBuiltinChartType } from '@nao/shared/chart-types';
+import { countPlottedRows } from '@nao/shared/chart-series';
+import { DEFAULT_CHAT_CHART_HEIGHT, isBuiltinChartType, usesDefaultChartAspect } from '@nao/shared/chart-types';
 import { memo, useMemo } from 'react';
 
 import { McpAppHeader } from './mcp-app-header';
@@ -6,16 +7,20 @@ import { OpenInNaoButton } from './open-in-nao-button';
 import type { displayChart } from '@nao/shared/tools';
 import type { ReactNode } from 'react';
 import type { McpChartEmbedStoredConfig } from '@nao/shared';
+import type { StoryThemePair } from '@nao/shared/story-theme';
 import { sortByDateKey } from '@/lib/charts.utils';
 import { ChartDisplay } from '@/components/tool-calls/display-chart';
+import { StoryThemeProvider, useStoryThemeForCurrentMode } from '@/components/story-theme-provider';
 
 interface ChartAppViewProps {
 	config: McpChartEmbedStoredConfig;
 	data: Record<string, unknown>[];
+	theme?: StoryThemePair | null;
 	naoUrl?: string;
 }
 
-export const ChartAppView = memo(function ChartAppView({ config, data, naoUrl }: ChartAppViewProps) {
+export const ChartAppView = memo(function ChartAppView({ config, data, theme, naoUrl }: ChartAppViewProps) {
+	const storyTheme = useStoryThemeForCurrentMode(theme);
 	const chartData = useMemo(
 		() => (config.xAxisType === 'date' ? sortByDateKey(data, config.xAxisKey) : data),
 		[data, config.xAxisKey, config.xAxisType],
@@ -56,8 +61,15 @@ export const ChartAppView = memo(function ChartAppView({ config, data, naoUrl }:
 			</div>
 		);
 	} else {
+		const rowCount = countPlottedRows(chartData, config.xAxisKey, config.breakdownKey);
+		const usesAspectRatio = usesDefaultChartAspect({
+			chartType: config.chartType,
+			rowCount,
+			requestedHeight: config.height,
+			defaultHeight: DEFAULT_CHAT_CHART_HEIGHT,
+		});
 		body = (
-			<div className={`min-h-[14rem] w-full ${config.chartType !== 'kpi_card' ? 'aspect-3/2' : ''}`}>
+			<div className={`min-h-[14rem] w-full ${usesAspectRatio ? 'aspect-3/2' : ''}`}>
 				<ChartDisplay
 					data={chartData}
 					chartType={config.chartType}
@@ -73,6 +85,10 @@ export const ChartAppView = memo(function ChartAppView({ config, data, naoUrl }:
 					yAxisRightMax={config.yAxisRightMax}
 					yAxisRightLabel={config.yAxisRightLabel}
 					showLegend={config.showLegend}
+					breakdownKey={config.breakdownKey}
+					breakdownLimit={config.breakdownLimit}
+					height={config.height}
+					defaultHeight={DEFAULT_CHAT_CHART_HEIGHT}
 				/>
 			</div>
 		);
@@ -81,9 +97,12 @@ export const ChartAppView = memo(function ChartAppView({ config, data, naoUrl }:
 	return (
 		<div className='flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden bg-background text-foreground'>
 			<McpAppHeader title={config.title}>{naoUrl ? <OpenInNaoButton url={naoUrl} /> : null}</McpAppHeader>
-			<div className='min-h-0 flex-1 overflow-auto'>
+			<StoryThemeProvider
+				theme={storyTheme}
+				className='flex min-h-0 flex-1 flex-col overflow-auto bg-background text-foreground'
+			>
 				<div className='mx-auto flex w-full min-w-0 max-w-5xl flex-col p-4 md:p-8'>{body}</div>
-			</div>
+			</StoryThemeProvider>
 		</div>
 	);
 });

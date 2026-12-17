@@ -38,13 +38,21 @@ import { verifyJwtWithLocalJwks } from './mcp/verify-jwt';
 import * as orgQueries from './queries/organization.queries';
 import * as projectQueries from './queries/project.queries';
 import * as userQueries from './queries/user.queries';
-import { DEACTIVATED_ACCOUNT_MESSAGE } from './services/account-status.service';
 import { initializeSelfHostedUserAfterCreation } from './services/auth-user-onboarding.service';
+import {
+	assertCloudSsoSignInAllowed,
+	augmentPluginsWithCloudSso,
+	CLOUD_SSO_SIGN_IN_PATH,
+	findCloudSsoOrganizationId,
+	getCloudSsoDisabledPaths,
+	isCloudSsoEmailTrusted,
+} from './services/cloud-sso-auth.service';
 import { activateUserJoinCandidates } from './services/credit-grant.service';
 import { emailService } from './services/email';
 import { githubApiUrl, githubNoreplyEmail, githubOAuthConfig } from './services/github';
 import { augmentPluginsWithGithubEnterprise } from './services/github-enterprise-auth.service';
 import * as gitlabService from './services/gitlab';
+import { tryReconcileGroupsMembershipsForUser } from './services/groups-config-apply.service';
 import { hasFeature, LICENSE_FEATURES } from './services/license.service';
 import { addOrganizationMemberIfMissing } from './services/membership.service';
 import {
@@ -53,9 +61,13 @@ import {
 } from './services/microsoft-auth.service';
 import { augmentPluginsWithOidc, getOidcProviderId, getTrustedProvidersForOidc } from './services/oidc-auth.service';
 import { enqueueOnce } from './services/scheduler.service';
+import { sessionRotation } from './services/session-rotation-auth.service';
+import { readSignupOrigin, refuseDeactivatedAccount, screenSignup } from './services/signup-screening.service';
 import { syncSsoLoginGroups } from './services/sso-login-sync.service';
 import { shouldExpireSsoSession } from './services/sso-session.service';
+import { isTwoFactorSetupRequired, twoFactorPlugin } from './services/two-factor.service';
 import { CLOUD_WELCOME_EMAIL_JOB_NAME } from './types/email';
+import { isDisposableEmail } from './utils/disposable-email';
 import { buildAccountExistsEmail, buildForgotPasswordEmail, buildVerifyEmail } from './utils/email-builders';
 import { logger, serializeError } from './utils/logger';
 import { memoizeUntilRejected } from './utils/memoize-until-rejected';
@@ -63,6 +75,8 @@ import { buildUsernameAllowlist, isEmailDomainAllowed, resolveProviderId } from 
 
 type MetadataHandler = (request: Request) => Promise<Response>;
 
+/** Deliberately vague, so a refused signup does not reveal which check refused it. */
+const REFUSED_SIGNUP_MESSAGE = 'We have encountered an error. Please contact support if the problem persists.';
 const OAUTH_LOGIN_PAGE = '/login';
 const OAUTH_CONSENT_PAGE = '/consent';
 /** How long a public-MCP flow may take from authorize to consent. */
@@ -83,13 +97,16 @@ export const getAuth = () => defaultAuth.get();
 export const getSession = async (headers: Headers) => {
 	const auth = await getAuth();
 	const session = await auth.api.getSession({ headers });
-	if (!session?.session || !(await shouldExpireSsoSession(session.session))) {
-		return session;
+	if (!session) {
+		return null;
+	}
+	if (await shouldExpireSsoSession(session.session)) {
+		const context = await auth.$context;
+		await context.internalAdapter.deleteSession(session.session.token);
+		return null;
 	}
 
-	const context = await auth.$context;
-	await context.internalAdapter.deleteSession(session.session.token);
-	return null;
+	return { ...session, twoFactorSetupRequired: await isTwoFactorSetupRequired(session.user) };
 };
 
 export function updateAuth() {
@@ -235,6 +252,7 @@ async function createAuthInstance(baseURL: string) {
 		augmentSocialProvidersWithMicrosoft(socialProviders);
 		augmentPluginsWithOidc(ssoPlugins);
 	}
+	augmentPluginsWithCloudSso(ssoPlugins);
 
 	const trustedProviders = [
 		'google',
@@ -254,6 +272,7 @@ async function createAuthInstance(baseURL: string) {
 		plugins: [
 			bearer(),
 			jwt(),
+			sessionRotation(),
 			oauthProvider({
 				loginPage: OAUTH_LOGIN_PAGE,
 				consentPage: OAUTH_CONSENT_PAGE,
@@ -263,8 +282,10 @@ async function createAuthInstance(baseURL: string) {
 				allowUnauthenticatedClientRegistration: env.ALLOW_UNAUTHENTICATED_DCR,
 				validAudiences: MCP_VALID_AUDIENCES,
 			}),
+			twoFactorPlugin(),
 			...ssoPlugins,
 		],
+		disabledPaths: getCloudSsoDisabledPaths(),
 		trustedOrigins: baseURL ? [baseURL, ...(env.MODE === 'dev' ? ['http://localhost:3000'] : [])] : undefined,
 		emailVerification: emailVerificationEnabled
 			? {
@@ -305,6 +326,10 @@ async function createAuthInstance(baseURL: string) {
 							window: 60,
 							max: 3,
 						},
+						'/sign-up/email': {
+							window: 60 * 60,
+							max: 5,
+						},
 					},
 				}
 			: undefined,
@@ -316,6 +341,11 @@ async function createAuthInstance(baseURL: string) {
 			},
 		},
 		hooks: {
+			before: createAuthMiddleware(async (ctx) => {
+				if (ctx.path === CLOUD_SSO_SIGN_IN_PATH) {
+					await assertCloudSsoSignInAllowed(ctx.body);
+				}
+			}),
 			after: createAuthMiddleware(async (ctx) => {
 				const publicIssuerResponse = await applyPublicIssuer(ctx);
 				const returned = publicIssuerResponse ?? ctx.context.returned;
@@ -362,6 +392,14 @@ async function createAuthInstance(baseURL: string) {
 					before: async (user, ctx) => {
 						const providerId = resolveProviderId(ctx);
 
+						if (isCloud && isDisposableEmail(user.email)) {
+							logger.warn('Blocked a signup with a disposable email', {
+								source: 'system',
+								context: { email: user.email, provider: providerId ?? 'email' },
+							});
+							throw new APIError('FORBIDDEN', { message: REFUSED_SIGNUP_MESSAGE });
+						}
+
 						if (providerId === 'google' && !isEmailDomainAllowed(user.email, googleAuthDomains)) {
 							throw new APIError('FORBIDDEN', {
 								message: 'This email domain is not authorized to access this application.',
@@ -378,20 +416,38 @@ async function createAuthInstance(baseURL: string) {
 							});
 						}
 
-						return true;
+						const provider = providerId ?? 'email';
+						const origin = readSignupOrigin(ctx?.headers ?? ctx?.request?.headers);
+						const screening = await screenSignup({ email: user.email, provider, ...origin });
+						if (screening === 'block') {
+							logger.warn('Blocked a signup flagged by screening', {
+								source: 'system',
+								context: { email: user.email, provider },
+							});
+							throw new APIError('FORBIDDEN', { message: REFUSED_SIGNUP_MESSAGE });
+						}
+
+						const emailTrusted = await isCloudSsoEmailTrusted(providerId, user.email);
+						if (!emailTrusted && screening !== 'review') {
+							return true;
+						}
+						return {
+							data: {
+								...user,
+								...(emailTrusted && { emailVerified: true }),
+								...(screening === 'review' && { deactivatedAt: user.createdAt }),
+							},
+						};
 					},
 					async after(user, ctx) {
 						const providerId = resolveProviderId(ctx);
 
 						try {
 							if (isCloud) {
-								const matchedOrg =
-									providerId === 'google'
-										? await orgQueries.findOrganizationByEmailDomain(user.email)
-										: null;
-								if (matchedOrg) {
+								const matchedOrgId = await findOrganizationIdForNewCloudUser(user.email, providerId);
+								if (matchedOrgId) {
 									await addOrganizationMemberIfMissing({
-										orgId: matchedOrg.id,
+										orgId: matchedOrgId,
 										userId: user.id,
 										role: env.DEFAULT_USER_ROLE,
 									});
@@ -414,11 +470,16 @@ async function createAuthInstance(baseURL: string) {
 						}
 					},
 				},
+				update: {
+					after: async (user) => {
+						await tryReconcileGroupsMembershipsForUser(user.id);
+					},
+				},
 				delete: {
 					before: async (user) => {
 						try {
 							const { cleanupContextWorktree } = await import('./services/context-explorer-git.service');
-							const projects = await projectQueries.listUserProjects(user.id);
+							const projects = await projectQueries.listUserProjects(user.id, { includeInactive: true });
 							for (const project of projects) {
 								if (project.path) {
 									await cleanupContextWorktree(project.id, project.path, user.id);
@@ -436,14 +497,15 @@ async function createAuthInstance(baseURL: string) {
 			},
 			session: {
 				create: {
-					before: async (session) => {
+					before: async (session, ctx) => {
 						if (await userQueries.isUserDeactivated(session.userId)) {
-							throw new APIError('FORBIDDEN', { message: DEACTIVATED_ACCOUNT_MESSAGE });
+							refuseDeactivatedAccount(ctx);
 						}
 						return true;
 					},
 					async after(session, ctx) {
 						await syncSsoLoginGroups(session.userId, resolveProviderId(ctx));
+						await tryReconcileGroupsMembershipsForUser(session.userId);
 						await activateUserJoinCandidates(session.userId);
 					},
 				},
@@ -453,9 +515,24 @@ async function createAuthInstance(baseURL: string) {
 			additionalFields: {
 				requiresPasswordReset: { type: 'boolean', default: false, input: false },
 				messagingProviderCode: { type: 'string', default: '', input: false },
+				deactivatedAt: { type: 'date', required: false, input: false },
 			},
 		},
 	});
+}
+
+async function findOrganizationIdForNewCloudUser(
+	email: string,
+	providerId: string | undefined,
+): Promise<string | null> {
+	const ssoOrganizationId = await findCloudSsoOrganizationId(providerId);
+	if (ssoOrganizationId) {
+		return ssoOrganizationId;
+	}
+	if (providerId !== 'google') {
+		return null;
+	}
+	return (await orgQueries.findOrganizationByEmailDomain(email))?.id ?? null;
 }
 
 async function emailExistingAccountOwner(
@@ -480,13 +557,14 @@ async function sendAccountExistsEmail(user: { email: string; name: string }) {
 	await emailService.sendEmail(user.email, await buildAccountExistsEmail(user, env.BETTER_AUTH_URL));
 }
 
-async function enqueueVerifiedUserWelcomeEmail(userId: string): Promise<void> {
+/** An account held by signup screening gets its welcome email once it is reactivated. */
+export async function enqueueVerifiedUserWelcomeEmail(userId: string): Promise<void> {
 	if (!isCloudWelcomeEmailEnabled()) {
 		return;
 	}
 	try {
 		const user = await userQueries.getUser({ id: userId });
-		if (!user?.emailVerified || user.requiresPasswordReset) {
+		if (!user?.emailVerified || user.requiresPasswordReset || user.deactivatedAt) {
 			return;
 		}
 		await enqueueOnce({

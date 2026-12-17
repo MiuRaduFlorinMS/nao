@@ -1,8 +1,10 @@
 import os
 import warnings
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from nao_core.config.base import LLM_OVERRIDE_NOTICE, NaoConfig, annotate_llm_override, annotate_optional_templates
@@ -72,6 +74,55 @@ def test_save_preserves_metabase_api_key(tmp_path):
     saved_config = NaoConfig.load(tmp_path)
     assert saved_config.metabase is not None
     assert saved_config.metabase.api_key.get_secret_value() == "secret-key"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param("tests/analytics", "tests/analytics", id="same_folder"),
+        pytest.param("tests/analytics", "tests/analytics/finance", id="nested_folder"),
+    ],
+)
+def test_repo_targets_must_not_overlap(first: str, second: str):
+    repos = [
+        {"name": name, "url": f"https://github.com/acme/{name}", "targets": [{"source": "tests", "target": target}]}
+        for name, target in (("analytics", first), ("finance", second))
+    ]
+
+    with pytest.raises(ValidationError, match="overlap"):
+        NaoConfig.model_validate({"project_name": "acme", "repos": repos})
+
+
+def test_from_file_value_is_loaded_then_saved_as_a_reference(tmp_path):
+    (tmp_path / "tables.yml").write_text("- analytics.orders\n")
+    (tmp_path / "nao_config.yaml").write_text(
+        "project_name: acme\n"
+        "databases:\n"
+        "  - name: warehouse\n"
+        "    type: duckdb\n"
+        "    path: warehouse.duckdb\n"
+        "    include:\n"
+        "      from_file: tables.yml\n"
+    )
+
+    config = NaoConfig.load(tmp_path)
+    config.save(tmp_path)
+
+    assert config.databases[0].include == ["analytics.orders"]
+    saved_database = yaml.safe_load((tmp_path / "nao_config.yaml").read_text())["databases"][0]
+    assert saved_database["include"] == {"from_file": "tables.yml"}
+
+
+def test_rules_file_can_live_in_a_synced_repository():
+    config = NaoConfig.model_validate({"project_name": "acme", "rules_file": "./repos/business_context/RULES.md"})
+
+    assert config.rules_file == "repos/business_context/RULES.md"
+
+
+@pytest.mark.parametrize("rules_file", ["../RULES.md", "/etc/RULES.md", ".env", "repos/.git/RULES.md"])
+def test_rules_file_must_stay_a_visible_file_of_the_project(rules_file: str):
+    with pytest.raises(ValidationError, match="rules_file"):
+        NaoConfig.model_validate({"project_name": "acme", "rules_file": rules_file})
 
 
 def test_threads_must_be_positive():
@@ -485,6 +536,22 @@ def test_query_history_fields_loaded_from_yaml_dict():
     assert db.query_history_days == 7
     assert db.query_history_exclude_patterns == [r"SYSTEM\$", r"CURRENT_SESSION"]
     assert db.get_query_history_sql(7) == "SELECT q AS query_text FROM log WHERE ts > now() - interval '7 days'"
+
+
+def test_try_load_does_not_mutate_cwd_and_resolves_relative_duckdb_path(tmp_path: Path):
+    db_file = tmp_path / "data" / "local.duckdb"
+    db_file.parent.mkdir(parents=True)
+    (tmp_path / "nao_config.yaml").write_text(
+        "project_name: relative-test\ndatabases:\n  - name: local\n    type: duckdb\n    path: data/local.duckdb\n"
+    )
+    cwd_before = os.getcwd()
+
+    config = NaoConfig.try_load(tmp_path, exit_on_error=False)
+
+    assert os.getcwd() == cwd_before
+    assert config is not None
+    assert len(config.databases) == 1
+    assert config.databases[0]._resolve_project_relative_path("data/local.duckdb") == str(db_file.resolve())
 
 
 def _duckdb(**fields) -> DuckDBConfig:

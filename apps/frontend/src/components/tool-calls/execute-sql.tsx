@@ -1,20 +1,21 @@
+import { formatCount } from '@nao/shared';
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Code, Copy, Download, Palette, Pencil, Table as TableIcon } from 'lucide-react';
 import { ToolCallWrapper } from './tool-call-wrapper';
 import { ToolOutputFallback } from './tool-output-fallback';
-import { TableFormatEditDialog } from './display-table-edit-dialog';
+import { LazyTableFormatEditDialog } from './lazy-edit-dialogs';
 import { SqlQueryDisplay } from './sql-query-display';
 import { SqlResultDisplay } from './sql-result-display';
 import type { ActionButton } from './tool-call-wrapper';
 import type { ToolCallComponentProps } from '.';
 import type { ColumnConditionalFormats } from '@nao/shared/conditional-formatting';
 import type { DataExportFormat } from '@/components/export-data-menu';
-import { useOptionalAgentContext } from '@/contexts/agent.provider';
-import { useSidePanel } from '@/contexts/side-panel';
+import { useAgentRunning, useOptionalAgentActions } from '@/contexts/agent.provider';
+import { useSidePanelActions } from '@/contexts/side-panel';
 import { useLoadAllQueryRows, useQueryRowsSource } from '@/hooks/use-query-rows';
 import { useToolCallContext } from '@/contexts/tool-call';
-import { SidePanelContent } from '@/components/side-panel/sql-editor';
+import { LazySqlEditorPanel } from '@/components/side-panel/lazy-sql-editor';
 import { trpc } from '@/main';
 
 type ViewMode = 'results' | 'query';
@@ -26,10 +27,11 @@ export const ExecuteSqlToolCall = ({
 	const [conditionalFormats, setConditionalFormats] = useState<ColumnConditionalFormats>({});
 	const [isFormatOpen, setIsFormatOpen] = useState(false);
 	const { isSettled } = useToolCallContext();
-	const { open: openSidePanel } = useSidePanel();
-	const agent = useOptionalAgentContext();
+	const { open: openSidePanel } = useSidePanelActions();
+	const agent = useOptionalAgentActions();
+	const isAgentRunning = useAgentRunning();
 	const chatId = agent?.chatId;
-	const isEditable = Boolean(agent && !agent.isReadonly && !agent.isRunning && output?.id && input?.sql_query);
+	const isEditable = Boolean(agent && !agent.isReadonly && !isAgentRunning && output?.id && input?.sql_query);
 	const logDownload = useMutation(trpc.analyticsEvent.logChatDownload.mutationOptions());
 	const rowsSource = useQueryRowsSource(toolCallId, output);
 	const loadAllRows = useLoadAllQueryRows(rowsSource);
@@ -38,7 +40,7 @@ export const ExecuteSqlToolCall = ({
 		if (state === 'input-streaming' || !output || !input) {
 			return;
 		}
-		openSidePanel(<SidePanelContent input={input} output={output} toolCallId={toolCallId} editable={editable} />);
+		openSidePanel(<LazySqlEditorPanel input={input} output={output} toolCallId={toolCallId} editable={editable} />);
 	};
 
 	const handleExport = (format: DataExportFormat) => {
@@ -118,7 +120,7 @@ export const ExecuteSqlToolCall = ({
 					<span className='text-xs text-muted-foreground truncate'>{input?.name ?? input?.sql_query}</span>
 				</span>
 			}
-			badge={output?.row_count && `${output.row_count} rows`}
+			badge={output && formatCount(output.row_count, 'row')}
 			actions={isSettled ? actions : []}
 		>
 			{viewMode === 'query' && input?.sql_query ? (
@@ -126,7 +128,7 @@ export const ExecuteSqlToolCall = ({
 			) : output ? (
 				<>
 					<SqlResultDisplay output={output} rowsSource={rowsSource} conditionalFormats={conditionalFormats} />
-					<TableFormatEditDialog
+					<LazyTableFormatEditDialog
 						open={isFormatOpen}
 						onOpenChange={setIsFormatOpen}
 						columns={output.columns}

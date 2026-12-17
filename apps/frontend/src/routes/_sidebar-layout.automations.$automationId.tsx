@@ -1,10 +1,10 @@
+import { isAutomationActive } from '@nao/shared/types';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
-import { ArrowLeft, Check, Loader2, Mail, Play, Trash, X } from 'lucide-react';
+import { ArrowLeft, Check, Loader2, Mail, MoreHorizontal, Play, Share2, Trash, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 
 import type { AutomationFormHandle, AutomationFormValue } from '@/components/automations-form';
-import GithubIcon from '@/components/icons/github-icon.svg';
 import {
 	AutomationChatPanel,
 	OpenAutomationChatButton,
@@ -12,11 +12,22 @@ import {
 } from '@/components/automation-chat-panel';
 import { AutomationEditorLayout } from '@/components/automation-editor-layout';
 import { AutomationForm } from '@/components/automations-form';
+import GithubIcon from '@/components/icons/github-icon.svg';
 import SlackIcon from '@/components/icons/slack.svg';
+import { ShareDialog } from '@/components/share-dialog';
+import { SHARE_ROLE_LABELS } from '@/components/share-role-select';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { usePermissions } from '@/hooks/use-permissions';
+import { getRunStatusBadgeVariant } from '@/lib/automation-runs';
 import { isMac } from '@/lib/platform';
 import { requireAutomationsEnabled } from '@/lib/route-guards';
 import { cn } from '@/lib/utils';
@@ -33,7 +44,9 @@ function AutomationDetailPage() {
 	const { automationId } = Route.useParams();
 	const navigate = useNavigate();
 	const queryClient = useQueryClient();
+	const { isAdmin } = usePermissions();
 	const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+	const [isShareOpen, setIsShareOpen] = useState(false);
 	const [isChatOpen, setIsChatOpen] = useAutomationChatPanelOpen();
 	const formHandleRef = useRef<AutomationFormHandle>(null);
 	const detail = useQuery(
@@ -66,7 +79,7 @@ function AutomationDetailPage() {
 	async function handleDelete() {
 		await deleteAutomation.mutateAsync({ id: automationId });
 		await queryClient.invalidateQueries({ queryKey: trpc.automation.list.queryKey() });
-		navigate({ to: '/feed' });
+		navigate({ to: '/automations' });
 	}
 
 	async function handleRunNow() {
@@ -92,6 +105,10 @@ function AutomationDetailPage() {
 
 	const automation = detail.data?.automation;
 	const runs = detail.data?.runs ?? [];
+	const isOwner = automation?.accessRole === 'owner';
+	const canEdit = isOwner || automation?.accessRole === 'editor';
+	const canShare = canEdit || isAdmin;
+	const isActive = automation ? isAutomationActive(automation) : false;
 	const cancellingRunId = cancelRun.isPending ? (cancelRun.variables?.runId ?? null) : null;
 	const automationFormId = `automation-form-${automationId}`;
 	const saveShortcutLabel = getSaveShortcutLabel();
@@ -99,7 +116,8 @@ function AutomationDetailPage() {
 	return (
 		<AutomationEditorLayout
 			chatPanel={
-				automation && (
+				automation &&
+				canEdit && (
 					<AutomationChatPanel
 						key={automationId}
 						automationId={automationId}
@@ -110,14 +128,19 @@ function AutomationDetailPage() {
 				)
 			}
 		>
-			<div className='mb-6 flex items-center justify-between gap-3 flex-wrap'>
+			<div className='@container mb-6 flex items-center justify-between gap-3 flex-wrap'>
 				<Button variant='ghost' size='sm' asChild>
-					<Link to='/feed'>
+					<Link to='/automations'>
 						<ArrowLeft className='size-4' />
 						Automations
 					</Link>
 				</Button>
 				<div className='flex items-center gap-2'>
+					{automation && automation.accessRole !== 'owner' && (
+						<Badge variant='secondary' className='rounded-full'>
+							Shared with you · {SHARE_ROLE_LABELS[automation.accessRole]}
+						</Badge>
+					)}
 					{automation && hasUnsavedChanges && (
 						<Button
 							type='submit'
@@ -135,34 +158,72 @@ function AutomationDetailPage() {
 							)}
 						</Button>
 					)}
-					{automation && automation.cron && (
+					{automation && canEdit && (
 						<div className='flex items-center gap-2 rounded-md border bg-background/60 px-2.5 py-1.75'>
 							<Switch
-								checked={automation.enabled}
+								checked={isActive}
 								onCheckedChange={handleSetEnabled}
 								disabled={setAutomationEnabled.isPending}
 							/>
 							<button
 								type='button'
 								className='text-sm font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-50'
-								onClick={() => handleSetEnabled(!automation.enabled)}
+								onClick={() => handleSetEnabled(!isActive)}
 								disabled={setAutomationEnabled.isPending}
 							>
-								{automation.enabled ? 'Enabled' : 'Paused'}
+								{isActive ? 'Enabled' : 'Paused'}
 							</button>
 						</div>
 					)}
-					{automation && <OpenAutomationChatButton isOpen={isChatOpen} onOpen={() => setIsChatOpen(true)} />}
-					<Button variant='secondary' onClick={handleRunNow} disabled={!automation || runNow.isPending}>
-						<Play className='size-4' />
-						{runNow.isPending ? 'Starting...' : 'Run now'}
-					</Button>
-					<Button variant='destructive' onClick={handleDelete} disabled={deleteAutomation.isPending}>
-						<Trash className='size-4' />
-						Delete
-					</Button>
+					{automation && canEdit && (
+						<OpenAutomationChatButton isOpen={isChatOpen} onOpen={() => setIsChatOpen(true)} />
+					)}
+					{canShare && (
+						<Button variant='outline' onClick={() => setIsShareOpen(true)} className='@max-2xl:hidden'>
+							<Share2 className='size-4' />
+							Share
+						</Button>
+					)}
+					{canEdit && (
+						<Button
+							variant='secondary'
+							onClick={handleRunNow}
+							disabled={runNow.isPending}
+							title='Run now'
+							className='@max-2xl:px-2.5'
+						>
+							<Play className='size-4' />
+							<span className='@max-2xl:sr-only'>{runNow.isPending ? 'Starting...' : 'Run now'}</span>
+						</Button>
+					)}
+					{isOwner && (
+						<Button
+							variant='destructive'
+							onClick={handleDelete}
+							disabled={deleteAutomation.isPending}
+							className='@max-2xl:hidden'
+						>
+							<Trash className='size-4' />
+							Delete
+						</Button>
+					)}
+					{canShare && (
+						<AutomationActionsMenu
+							onShare={() => setIsShareOpen(true)}
+							onDelete={isOwner ? handleDelete : undefined}
+							isDeleting={deleteAutomation.isPending}
+						/>
+					)}
 				</div>
 			</div>
+
+			{automation && (
+				<ShareDialog
+					open={isShareOpen}
+					onOpenChange={setIsShareOpen}
+					target={{ kind: 'automation', automationId }}
+				/>
+			)}
 
 			{!detail.isLoading && !automation && <p className='text-sm text-muted-foreground'>Automation not found.</p>}
 
@@ -179,7 +240,7 @@ function AutomationDetailPage() {
 						scheduleDescription: automation.scheduleDescription ?? undefined,
 						modelProvider: automation.modelProvider ?? undefined,
 						modelId: automation.modelId ?? undefined,
-						enabled: automation.enabled,
+						llmConfigId: automation.llmConfigId ?? undefined,
 						mcpEnabled: automation.mcpEnabled,
 						mcpServers: automation.mcpServers ?? undefined,
 						integrations: automation.integrations,
@@ -190,6 +251,7 @@ function AutomationDetailPage() {
 						enabled: automation.enabled,
 						scheduleDescription: automation.scheduleDescription,
 						cron: automation.cron,
+						timezone: automation.timezone,
 						webhookEnabled: automation.webhookEnabled,
 						eventTriggers: automation.eventTriggers,
 						nextRunAt: automation.scheduledJob?.runAt,
@@ -197,15 +259,57 @@ function AutomationDetailPage() {
 					}}
 					submitLabel='Save changes'
 					isPending={updateAutomation.isPending}
-					aside={<PreviousRuns runs={runs} onCancelRun={handleCancelRun} cancellingRunId={cancellingRunId} />}
+					aside={
+						<PreviousRuns
+							automationId={automationId}
+							runs={runs}
+							onCancelRun={canEdit ? handleCancelRun : undefined}
+							cancellingRunId={cancellingRunId}
+							isOwner={isOwner}
+						/>
+					}
 					showSubmitButton={false}
 					autoSaveControls
-					saveShortcut
+					saveShortcut={canEdit}
+					readOnly={!canEdit}
 					onDirtyChange={setHasUnsavedChanges}
 					onSubmit={handleUpdate}
 				/>
 			)}
 		</AutomationEditorLayout>
+	);
+}
+
+/** Share and Delete fold into this menu when the header is too narrow for their buttons. */
+function AutomationActionsMenu({
+	onShare,
+	onDelete,
+	isDeleting,
+}: {
+	onShare: () => void;
+	onDelete?: () => void;
+	isDeleting: boolean;
+}) {
+	return (
+		<DropdownMenu>
+			<DropdownMenuTrigger asChild>
+				<Button variant='outline' size='icon' aria-label='More actions' className='hidden @max-2xl:inline-flex'>
+					<MoreHorizontal className='size-4' />
+				</Button>
+			</DropdownMenuTrigger>
+			<DropdownMenuContent align='end'>
+				<DropdownMenuItem onSelect={onShare}>
+					<Share2 />
+					Share
+				</DropdownMenuItem>
+				{onDelete && (
+					<DropdownMenuItem variant='destructive' disabled={isDeleting} onSelect={onDelete}>
+						<Trash />
+						Delete
+					</DropdownMenuItem>
+				)}
+			</DropdownMenuContent>
+		</DropdownMenu>
 	);
 }
 
@@ -236,14 +340,19 @@ type IntegrationResultGroup = {
 	destinations: IntegrationResult[];
 };
 
+/** Run chats belong to the automation's owner: they open them, everyone else gets a read-only view. */
 function PreviousRuns({
+	automationId,
 	runs,
 	onCancelRun,
 	cancellingRunId,
+	isOwner,
 }: {
+	automationId: string;
 	runs: AutomationRun[];
-	onCancelRun: (runId: string) => void;
+	onCancelRun?: (runId: string) => void;
 	cancellingRunId: string | null;
+	isOwner: boolean;
 }) {
 	return (
 		<section className='grid gap-2 rounded-xl border bg-background/60 p-4'>
@@ -256,9 +365,11 @@ function PreviousRuns({
 				{runs.map((run) => (
 					<PreviousRunRow
 						key={run.id}
+						automationId={automationId}
 						run={run}
 						onCancelRun={onCancelRun}
 						isCancelling={cancellingRunId === run.id}
+						isOwner={isOwner}
 					/>
 				))}
 			</div>
@@ -267,21 +378,30 @@ function PreviousRuns({
 }
 
 function PreviousRunRow({
+	automationId,
 	run,
 	onCancelRun,
 	isCancelling,
+	isOwner,
 }: {
+	automationId: string;
 	run: AutomationRun;
-	onCancelRun: (runId: string) => void;
+	onCancelRun?: (runId: string) => void;
 	isCancelling: boolean;
+	isOwner: boolean;
 }) {
 	const navigate = useNavigate();
-	const canOpenChat = Boolean(run.chatId);
 	const isRunning = run.status === 'running';
+	const canOpenChat = Boolean(run.chatId);
 
 	function openChat() {
-		if (run.chatId) {
+		if (!run.chatId) {
+			return;
+		}
+		if (isOwner) {
 			navigate({ to: '/$chatId', params: { chatId: run.chatId } });
+		} else {
+			navigate({ to: '/automations/$automationId/runs/$runId', params: { automationId, runId: run.id } });
 		}
 	}
 
@@ -290,7 +410,7 @@ function PreviousRunRow({
 			<div className='flex items-center justify-between gap-2 text-xs'>
 				<div className='min-w-0 truncate text-muted-foreground'>{new Date(run.startedAt).toLocaleString()}</div>
 				<div className='flex items-center gap-1.5'>
-					{isRunning && (
+					{isRunning && onCancelRun && (
 						<Button
 							type='button'
 							variant='ghost'
@@ -314,7 +434,11 @@ function PreviousRunRow({
 					</Badge>
 				</div>
 			</div>
-			{run.errorMessage && <p className='mt-2 text-xs text-destructive'>{run.errorMessage}</p>}
+			{run.errorMessage && (
+				<p className='mt-2 line-clamp-3 text-xs text-destructive wrap-anywhere' title={run.errorMessage}>
+					{run.errorMessage}
+				</p>
+			)}
 			{run.integrationResults.length > 0 && (
 				<IntegrationResultIcons runId={run.id} results={run.integrationResults} />
 			)}
@@ -343,16 +467,6 @@ function PreviousRunRow({
 			{content}
 		</div>
 	);
-}
-
-function getRunStatusBadgeVariant(status: string): 'default' | 'secondary' | 'destructive' | 'outline' {
-	if (status === 'failed') {
-		return 'destructive';
-	}
-	if (status === 'cancelled') {
-		return 'outline';
-	}
-	return 'secondary';
 }
 
 function IntegrationResultIcons({ runId, results }: { runId: string; results: IntegrationResult[] }) {

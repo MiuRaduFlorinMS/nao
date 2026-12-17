@@ -1,4 +1,4 @@
-import type { LlmProvider } from '@nao/shared/types';
+import type { LlmProvider, LlmSelectedModel } from '@nao/shared/types';
 import { ModelMessage, Tool } from 'ai';
 
 import { CompactionLLM } from '../agents/compaction';
@@ -15,9 +15,10 @@ import {
 	findLastUserMessageIndex,
 } from '../utils/ai';
 import { debugCompaction } from '../utils/debug';
-import { resolveAnnotationModelId, resolveDefaultModelSelection, resolveProviderModel } from '../utils/llm';
+import { resolveAnnotationModelId } from '../utils/llm';
 import { sanitizeToolCalls } from '../utils/model-message';
 import { scheduleSaveLlmInferenceRecord } from '../utils/schedule-task';
+import { resolveUserBackgroundModel } from './background-model.service';
 import { ITokenCounter, TokenCounter } from './token-counter';
 
 const CONTEXT_WINDOW_COMPACTION_THRESHOLD = 0.75;
@@ -34,12 +35,12 @@ interface CompactionResult {
 
 interface CompactConversationOptions {
 	chat: Pick<DBChat, 'id' | 'projectId' | 'userId'>;
-	provider: LlmProvider;
-	modelId: string;
+	modelSelection: LlmSelectedModel;
 	runId?: string;
 	billingMode?: ManagedAiUsageContext['billingMode'];
 	messages: ModelMessage[];
 	tools: Record<string, Tool>;
+	toolTokens?: number;
 	maxOutputTokens: number;
 	contextWindow: number;
 }
@@ -47,6 +48,7 @@ interface CompactConversationOptions {
 interface ResolvedCompactionLLM {
 	llm: ICompactionLLM;
 	provider: LlmProvider;
+	llmConfigId?: string;
 }
 
 interface CompactionServiceOptions {
@@ -68,6 +70,8 @@ export class CompactionError extends Error {
 export class RunCompaction {
 	private _attempted = false;
 	private _summary: string | undefined;
+	private _cachedToolsRef: Record<string, Tool> | undefined;
+	private _cachedToolTokens: number | undefined;
 
 	constructor(private readonly service: CompactionService) {}
 
@@ -77,8 +81,10 @@ export class RunCompaction {
 			return;
 		}
 
+		const toolTokens = await this._resolveToolTokens(opts.tools, opts.toolTokens);
 		await this.service.compactConversationIfNeeded({
 			...opts,
+			toolTokens,
 			onCompactionStarted: () => {
 				this._attempted = true;
 				opts.onCompactionStarted();
@@ -88,6 +94,19 @@ export class RunCompaction {
 				opts.onCompactionFinished(result);
 			},
 		});
+	}
+
+	private async _resolveToolTokens(tools: Record<string, Tool>, provided?: number): Promise<number> {
+		if (provided !== undefined) {
+			return provided;
+		}
+		if (this._cachedToolsRef === tools && this._cachedToolTokens !== undefined) {
+			return this._cachedToolTokens;
+		}
+		const estimated = await this.service.estimateToolTokens(tools);
+		this._cachedToolsRef = tools;
+		this._cachedToolTokens = estimated;
+		return estimated;
 	}
 
 	private _reapply(messages: ModelMessage[]): void {
@@ -176,14 +195,19 @@ export class CompactionService {
 		}
 	}
 
+	estimateToolTokens(tools: Record<string, Tool>): Promise<number> {
+		return this._tc.estimateTools(tools);
+	}
+
 	private async _shouldCompact({
 		messages,
 		tools,
+		toolTokens: providedToolTokens,
 		maxOutputTokens,
 		contextWindow,
 	}: CompactConversationOptions): Promise<boolean> {
 		const messageTokens = this._tc.estimateMessages(messages);
-		const toolTokens = await this._tc.estimateTools(tools);
+		const toolTokens = providedToolTokens ?? (await this._tc.estimateTools(tools));
 		const total = messageTokens + toolTokens + maxOutputTokens;
 		const threshold = contextWindow * CONTEXT_WINDOW_COMPACTION_THRESHOLD;
 
@@ -205,8 +229,7 @@ export class CompactionService {
 
 		const compaction = await this._resolveCompactionLLM(
 			opts.chat,
-			opts.provider,
-			opts.modelId,
+			opts.modelSelection,
 			opts.runId,
 			opts.billingMode,
 		);
@@ -215,7 +238,7 @@ export class CompactionService {
 		}
 
 		const result = await this._compactUpToLastUserMessage(compaction, opts, firstNonSystemIndex, lastUserIndex);
-		this._trackInference(opts, compaction.provider, compaction.llm.modelId, result.usage);
+		this._trackInference(opts, compaction.provider, compaction.llm.modelId, result.usage, compaction.llmConfigId);
 
 		return result;
 	}
@@ -238,34 +261,37 @@ export class CompactionService {
 
 	private async _resolveCompactionLLM(
 		chat: Pick<DBChat, 'id' | 'projectId' | 'userId'>,
-		provider: LlmProvider,
-		selectedModelId: string,
+		selectedModel: LlmSelectedModel,
 		runId?: string,
 		billingMode?: ManagedAiUsageContext['billingMode'],
 	): Promise<ResolvedCompactionLLM | undefined> {
-		const pinned = await resolveDefaultModelSelection(chat.projectId, 'compaction');
-		const effectiveProvider = pinned?.provider ?? provider;
-		const modelId =
-			pinned?.modelId ??
-			(await resolveAnnotationModelId(
-				chat.projectId,
-				{ provider, modelId: selectedModelId },
-				getProviderMeta(provider).extractorModelId,
-			));
-		const model = await resolveProviderModel(chat.projectId, effectiveProvider, modelId, false, {
-			userId: chat.userId,
+		const resolved = await resolveUserBackgroundModel({
 			projectId: chat.projectId,
-			chatId: chat.id,
-			runId,
-			category: 'compaction',
-			billingMode,
+			userId: chat.userId,
+			defaultCategory: 'compaction',
+			fallback: selectedModel,
+			preferredModelId: (selection) =>
+				resolveAnnotationModelId(
+					chat.projectId,
+					selection,
+					getProviderMeta(selection.provider).extractorModelId,
+				),
+			usageContext: {
+				userId: chat.userId,
+				projectId: chat.projectId,
+				chatId: chat.id,
+				runId,
+				category: 'compaction',
+				billingMode,
+			},
 		});
-		if (!model) {
+		if (!resolved) {
 			return undefined;
 		}
 		return {
-			llm: this.options.createCompactionLlm(disableModelReasoning(effectiveProvider, model), this._tc),
-			provider: effectiveProvider,
+			llm: this.options.createCompactionLlm(disableModelReasoning(resolved.provider, resolved.model), this._tc),
+			provider: resolved.provider,
+			llmConfigId: resolved.llmConfigId,
 		};
 	}
 
@@ -304,6 +330,7 @@ export class CompactionService {
 		provider: LlmProvider,
 		modelId: string,
 		usage: TokenUsage,
+		llmConfigId?: string,
 	) {
 		scheduleSaveLlmInferenceRecord({
 			type: 'compaction',
@@ -312,6 +339,7 @@ export class CompactionService {
 			chatId: opts.chat.id,
 			llmProvider: provider,
 			llmModelId: modelId,
+			llmConfigId,
 			...usage,
 		});
 	}

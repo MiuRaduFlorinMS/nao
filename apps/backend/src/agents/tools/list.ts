@@ -5,9 +5,16 @@ import path from 'path';
 
 import { ListOutput, renderToModelOutput } from '../../components/tool-outputs';
 import {
+	hasNaoInternalMcpTools,
+	isMcpSpecsFolder,
+	isNaoInternalMcpPath,
+	listNaoInternalMcpFolder,
+	naoInternalMcpFolderEntry,
+} from '../../services/nao-internal-mcp';
+import {
 	assertProjectContextPathAllowed,
 	isDocsProjectPath,
-	isProjectContextPathAllowed,
+	isProjectContextPathRenderAllowed,
 } from '../../services/project-context-path-access.service';
 import { toProjectPathError } from '../../services/project-path-error.service';
 import { isStorageEnabled } from '../../services/storage';
@@ -19,8 +26,9 @@ import { isStoryLibraryPath, STORY_LIBRARY_MOUNT, toStoryLibraryVirtualPath } fr
 import { isStoriesPath, STORIES_MOUNT, toStoriesVirtualPath } from '../../utils/story-mount';
 import {
 	isStoragePath,
+	loadNaoignorePatterns,
 	resolveCanonicalProjectPath,
-	shouldExcludeEntry,
+	shouldExcludeEntryWithPatterns,
 	STORAGE_MOUNT,
 	toStorageRelativePath,
 	toStorageScope,
@@ -49,7 +57,19 @@ const listAnywhere = (virtualPath: string, context: ToolContext): Promise<list.E
 	if (isStoragePath(virtualPath)) {
 		return listStorage(virtualPath, context);
 	}
+	if (isNaoInternalMcpPath(virtualPath)) {
+		return listNaoInternalMcpFolder(context, virtualPath);
+	}
+	if (isMcpSpecsFolder(virtualPath) && hasNaoInternalMcpTools(context)) {
+		return listMcpSpecsFolder(virtualPath, context);
+	}
 	return listProjectFolder(virtualPath, context);
+};
+
+/** nao's own server shows up next to the project's, even in a project that declares none. */
+const listMcpSpecsFolder = async (virtualPath: string, context: ToolContext): Promise<list.Entry[]> => {
+	const projectServers = await listProjectFolder(virtualPath, context).catch(() => []);
+	return [...projectServers, naoInternalMcpFolderEntry()];
 };
 
 const listStorage = async (virtualPath: string, context: ToolContext): Promise<list.Entry[]> => {
@@ -70,18 +90,18 @@ const listProjectFolder = async (virtualPath: string, context: ToolContext): Pro
 	assertProjectContextPathAllowed(context, virtualPath, canonical.virtualPath, 'directory');
 	const realPath = canonical.realPath;
 
-	// Get the relative path of the parent directory for naoignore matching
 	const parentRelativePath = canonical.virtualPath.replace(/^\/+/, '');
+	const naoignorePatterns = loadNaoignorePatterns(projectFolder);
 
 	const dirEntries = await readProjectDirectory(realPath, virtualPath, context);
 
-	// Filter out excluded entries (including .naoignore patterns)
 	const filteredEntries = dirEntries.filter((entry) => {
 		const childPath = path.posix.join(canonical.virtualPath, entry.name);
+		const isSymlink = entry.isSymbolicLink();
 		return (
-			!shouldExcludeEntry(entry.name, parentRelativePath, projectFolder) &&
-			!(entry.isSymbolicLink() && isDocsProjectPath(childPath)) &&
-			isAllowedProjectEntry(childPath, context, entry.isDirectory() ? 'directory' : 'file')
+			!shouldExcludeEntryWithPatterns(entry.name, parentRelativePath, naoignorePatterns) &&
+			!(isSymlink && isDocsProjectPath(childPath)) &&
+			isAllowedProjectEntry(childPath, context, entry.isDirectory() ? 'directory' : 'file', isSymlink)
 		);
 	});
 
@@ -105,10 +125,16 @@ const listProjectFolder = async (virtualPath: string, context: ToolContext): Pro
 					const childParentPath = path.posix.join(parentRelativePath, entry.name);
 					itemCount = subEntries.filter((subEntry) => {
 						const childPath = path.posix.join(canonical.virtualPath, entry.name, subEntry.name);
+						const isSubSymlink = subEntry.isSymbolicLink();
 						return (
-							!shouldExcludeEntry(subEntry.name, childParentPath, projectFolder) &&
-							!(subEntry.isSymbolicLink() && isDocsProjectPath(childPath)) &&
-							isAllowedProjectEntry(childPath, context, subEntry.isDirectory() ? 'directory' : 'file')
+							!shouldExcludeEntryWithPatterns(subEntry.name, childParentPath, naoignorePatterns) &&
+							!(isSubSymlink && isDocsProjectPath(childPath)) &&
+							isAllowedProjectEntry(
+								childPath,
+								context,
+								subEntry.isDirectory() ? 'directory' : 'file',
+								isSubSymlink,
+							)
 						);
 					}).length;
 				} catch {
@@ -138,10 +164,18 @@ async function readProjectDirectory(realPath: string, virtualPath: string, conte
 	}
 }
 
-function isAllowedProjectEntry(virtualPath: string, context: ToolContext, kind: 'file' | 'directory'): boolean {
+function isAllowedProjectEntry(
+	virtualPath: string,
+	context: ToolContext,
+	kind: 'file' | 'directory',
+	isSymbolicLink: boolean,
+): boolean {
 	try {
+		if (!isSymbolicLink) {
+			return isProjectContextPathRenderAllowed(context, virtualPath, virtualPath, kind);
+		}
 		const canonical = resolveCanonicalProjectPath(virtualPath, context.projectFolder);
-		return isProjectContextPathAllowed(context, virtualPath, canonical.virtualPath, kind);
+		return isProjectContextPathRenderAllowed(context, virtualPath, canonical.virtualPath, kind);
 	} catch {
 		return false;
 	}

@@ -1,14 +1,37 @@
 import { extractQueryIds } from '@nao/shared/story-segments';
 import { type StorySharingInfo, type StoryVersionOrigin } from '@nao/shared/types';
-import { aliasedTable, and, asc, countDistinct, desc, eq, inArray, isNull, max, or, type SQL, sql } from 'drizzle-orm';
+import {
+	aliasedTable,
+	and,
+	asc,
+	countDistinct,
+	desc,
+	eq,
+	inArray,
+	isNotNull,
+	isNull,
+	max,
+	min,
+	ne,
+	or,
+	type SQL,
+	sql,
+} from 'drizzle-orm';
 
-import s, { type DBStory, type DBStoryDataCache, type DBStoryVersion } from '../db/abstractSchema';
-import { db, type DBExecutor } from '../db/db';
+import s, {
+	type DBStory,
+	type DBStoryDataCache,
+	type DBStoryVersion,
+	type NewStoryVersion,
+} from '../db/abstractSchema';
+import { db, type DBExecutor, type DBTransaction } from '../db/db';
+import { call, rows, runSteps, runStepsInTransaction, type Steps, write } from '../db/query-steps';
 import type { StoryQuerySources } from '../types/story-cache';
 import { getOpenProjectIds } from '../utils/open-projects';
 import { isQuickQuestionForkType } from './chat.queries';
 import * as executeSqlQueries from './execute-sql.queries';
 import { listLockedUserGroupIdsOfMember } from './locked-user-groups';
+import { type EnqueueOnceInput, enqueueOnceJob } from './scheduled-job.queries';
 import { sharedStoryGrantsUser } from './shared-story.queries';
 
 export type UserStoryRow = Pick<
@@ -36,20 +59,29 @@ export type UserStoryRow = Pick<
 };
 
 const storyCertifier = aliasedTable(s.user, 'story_certifier');
+const latestStoryVersion = aliasedTable(s.storyVersion, 'latest_story_version');
 
 export async function getStoryByChatAndSlug(
 	chatId: string,
 	slug: string,
 	executor: DBExecutor = db,
 ): Promise<DBStory | null> {
-	const [row] = await executor
+	const [row] = await selectStoryByChatAndSlug(chatId, slug, executor).execute();
+
+	return row ?? null;
+}
+
+function* getStoryByChatAndSlugSteps(chatId: string, slug: string): Steps<DBStory | null> {
+	const [story] = yield* rows((executor) => selectStoryByChatAndSlug(chatId, slug, executor));
+	return story ?? null;
+}
+
+function selectStoryByChatAndSlug(chatId: string, slug: string, executor: DBExecutor) {
+	return executor
 		.select()
 		.from(s.story)
 		.where(and(eq(s.story.chatId, chatId), eq(s.story.slug, slug)))
-		.limit(1)
-		.execute();
-
-	return row ?? null;
+		.limit(1);
 }
 
 export function listCustomStoriesInChat(chatId: string, executor: DBExecutor = db): Promise<DBStory[]> {
@@ -68,12 +100,17 @@ export async function createCustomStory(
 	data: StoryOwnership & { slug: string; title: string },
 	executor: DBExecutor = db,
 ): Promise<DBStory> {
-	const [row] = await executor
-		.insert(s.story)
-		.values({ ...data, format: 'custom' })
-		.returning()
-		.execute();
-	return row;
+	return runSteps(createCustomStorySteps(data), executor);
+}
+
+export function* createCustomStorySteps(data: StoryOwnership & { slug: string; title: string }): Steps<DBStory> {
+	const [story] = yield* rows((executor) =>
+		executor
+			.insert(s.story)
+			.values({ ...data, format: 'custom' })
+			.returning(),
+	);
+	return story;
 }
 
 export async function getStoryById(storyId: string): Promise<DBStory | null> {
@@ -102,8 +139,19 @@ export async function getStoryProjectId(storyId: string): Promise<string | null>
 	return row.chatProjectId ?? row.storyProjectId ?? null;
 }
 
-export async function getStoryOwnerId(storyId: string): Promise<string | undefined> {
-	const [row] = await db
+export async function getStoryOwnerId(storyId: string, executor: DBExecutor = db): Promise<string | undefined> {
+	const [row] = await selectStoryOwnerIds(storyId, executor).execute();
+
+	return row?.chatUserId ?? row?.storyUserId ?? undefined;
+}
+
+export function getStoryOwnerIdSqlite(storyId: string, transaction: DBTransaction): string | undefined {
+	const row = selectStoryOwnerIds(storyId, transaction).get();
+	return row?.chatUserId ?? row?.storyUserId ?? undefined;
+}
+
+function selectStoryOwnerIds(storyId: string, executor: DBExecutor) {
+	return executor
 		.select({
 			storyUserId: s.story.userId,
 			chatUserId: s.chat.userId,
@@ -111,10 +159,7 @@ export async function getStoryOwnerId(storyId: string): Promise<string | undefin
 		.from(s.story)
 		.leftJoin(s.chat, eq(s.story.chatId, s.chat.id))
 		.where(eq(s.story.id, storyId))
-		.limit(1)
-		.execute();
-
-	return row?.chatUserId ?? row?.storyUserId ?? undefined;
+		.limit(1);
 }
 
 export type StoryOwner = { id: string; name: string; email: string };
@@ -133,7 +178,31 @@ export async function getStoryOwner(storyId: string): Promise<StoryOwner | null>
 	return row ?? null;
 }
 
-export async function getStoryByIdForUser(storyId: string, userId: string): Promise<UserStoryRow | null> {
+export function getStoryByIdForUser(storyId: string, userId: string): Promise<UserStoryRow | null> {
+	return getStoryRow(
+		and(
+			eq(s.story.id, storyId),
+			or(eq(s.chat.userId, userId), and(isNull(s.story.chatId), eq(s.story.userId, userId))),
+		)!,
+	);
+}
+
+/** Reads a story without checking who may see it: callers check access first, e.g. through its share. */
+export function getStoryWithLatestVersion(storyId: string): Promise<UserStoryRow | null> {
+	return getStoryRow(eq(s.story.id, storyId));
+}
+
+export function listStoriesWithLatestVersion(
+	storyIds: string[],
+	options?: { archived?: boolean; limit?: number },
+): Promise<UserStoryRow[]> {
+	if (storyIds.length === 0) {
+		return Promise.resolve([]);
+	}
+	return queryStoriesWithLatestVersion(inArray(s.story.id, storyIds), options);
+}
+
+async function getStoryRow(whereCondition: SQL): Promise<UserStoryRow | null> {
 	const latestVersions = latestVersionsSubquery();
 
 	const [row] = await db
@@ -166,12 +235,7 @@ export async function getStoryByIdForUser(storyId: string, userId: string): Prom
 			s.storyVersion,
 			and(eq(s.storyVersion.storyId, s.story.id), eq(s.storyVersion.version, latestVersions.maxVersion)),
 		)
-		.where(
-			and(
-				eq(s.story.id, storyId),
-				or(eq(s.chat.userId, userId), and(isNull(s.story.chatId), eq(s.story.userId, userId))),
-			),
-		)
+		.where(whereCondition)
 		.limit(1)
 		.execute();
 
@@ -332,43 +396,40 @@ export function isStoryVersionUniqueViolation(error: unknown): boolean {
 	);
 }
 
+type StoryVersionInput = {
+	chatId: string;
+	slug: string;
+	title: string;
+	code: string;
+	action: 'create' | 'update' | 'replace';
+	source: 'assistant' | 'user';
+	basedOnVersion?: number;
+} & VersionProvenance;
+
 export async function createStoryVersion(
-	data: {
-		chatId: string;
-		slug: string;
-		title: string;
-		code: string;
-		action: 'create' | 'update' | 'replace';
-		source: 'assistant' | 'user';
-		basedOnVersion?: number;
-	} & VersionProvenance,
+	data: StoryVersionInput,
 	executor: DBExecutor = db,
 ): Promise<DBStoryVersion & { title: string }> {
-	const story = await getOrCreateStory({ chatId: data.chatId, slug: data.slug, title: data.title }, executor);
+	return runSteps(createStoryVersionSteps(data), executor);
+}
 
-	const nextVersion = executor
-		.select({ v: sql<number>`coalesce(max(${s.storyVersion.version}), 0) + 1` })
-		.from(s.storyVersion)
-		.where(eq(s.storyVersion.storyId, story.id));
+export function* createStoryVersionSteps(data: StoryVersionInput): Steps<DBStoryVersion & { title: string }> {
+	const story = yield* getOrCreateStory({ chatId: data.chatId, slug: data.slug, title: data.title });
 
 	if (data.basedOnVersion !== undefined) {
-		await assertBasedOnLatestVersion(story.id, data.basedOnVersion, executor);
+		yield* assertBasedOnLatestVersion(story.id, data.basedOnVersion);
 	}
 	try {
-		const [created] = await executor
-			.insert(s.storyVersion)
-			.values({
-				storyId: story.id,
-				code: data.code,
-				action: data.action,
-				source: data.source,
-				origin: data.origin,
-				authorId: data.authorId,
-				sourceChatId: data.sourceChatId,
-				version: data.basedOnVersion === undefined ? sql`(${nextVersion})` : data.basedOnVersion + 1,
-			})
-			.returning()
-			.execute();
+		const created = yield* insertStoryVersionSteps({
+			storyId: story.id,
+			code: data.code,
+			action: data.action,
+			source: data.source,
+			origin: data.origin,
+			authorId: data.authorId,
+			sourceChatId: data.sourceChatId,
+			version: data.basedOnVersion === undefined ? undefined : data.basedOnVersion + 1,
+		});
 		return { ...created, title: story.title };
 	} catch (error) {
 		if (data.basedOnVersion !== undefined && isStoryVersionUniqueViolation(error)) {
@@ -396,28 +457,21 @@ export async function createStandaloneVersion(data: {
 		title: data.title,
 	});
 
-	const nextVersion = db
-		.select({ v: sql<number>`coalesce(max(${s.storyVersion.version}), 0) + 1` })
-		.from(s.storyVersion)
-		.where(eq(s.storyVersion.storyId, story.id));
-
 	if (data.basedOnVersion !== undefined) {
-		await assertBasedOnLatestVersion(story.id, data.basedOnVersion, db);
+		await runSteps(assertBasedOnLatestVersion(story.id, data.basedOnVersion));
 	}
 	try {
-		const [created] = await db
-			.insert(s.storyVersion)
-			.values({
+		const created = await runSteps(
+			insertStoryVersionSteps({
 				storyId: story.id,
 				code: data.code,
 				action: data.action,
 				source: data.source,
 				origin: data.origin,
 				authorId: data.userId,
-				version: data.basedOnVersion === undefined ? sql`(${nextVersion})` : data.basedOnVersion + 1,
-			})
-			.returning()
-			.execute();
+				version: data.basedOnVersion === undefined ? undefined : data.basedOnVersion + 1,
+			}),
+		);
 		return { ...created, title: story.title };
 	} catch (error) {
 		if (data.basedOnVersion !== undefined && isStoryVersionUniqueViolation(error)) {
@@ -436,36 +490,33 @@ export async function createStandaloneStory(data: {
 	source: 'assistant' | 'user';
 	origin: StoryVersionOrigin;
 }): Promise<{ id: string; slug: string; title: string; createdAt: Date; version: number } | null> {
-	return db.transaction(async (tx) => {
-		const [story] = await tx
-			.insert(s.story)
-			.values({
-				projectId: data.projectId,
-				userId: data.userId,
-				slug: data.slug,
-				title: data.title,
-			})
-			.onConflictDoNothing()
-			.returning()
-			.execute();
+	return runStepsInTransaction(function* () {
+		const [story] = yield* rows((executor) =>
+			executor
+				.insert(s.story)
+				.values({
+					projectId: data.projectId,
+					userId: data.userId,
+					slug: data.slug,
+					title: data.title,
+				})
+				.onConflictDoNothing()
+				.returning(),
+		);
 
 		if (!story) {
 			return null;
 		}
 
-		const [version] = await tx
-			.insert(s.storyVersion)
-			.values({
-				storyId: story.id,
-				code: data.code,
-				action: 'create',
-				source: data.source,
-				origin: data.origin,
-				authorId: data.userId,
-				version: 1,
-			})
-			.returning()
-			.execute();
+		const version = yield* insertStoryVersionSteps({
+			storyId: story.id,
+			code: data.code,
+			action: 'create',
+			source: data.source,
+			origin: data.origin,
+			authorId: data.userId,
+			version: 1,
+		});
 
 		return {
 			id: story.id,
@@ -475,6 +526,27 @@ export async function createStandaloneStory(data: {
 			version: version.version,
 		};
 	});
+}
+
+/** A story's content lives in its versions, so saving one also marks the story itself as updated. */
+export function* insertStoryVersionSteps({
+	version,
+	...values
+}: Omit<NewStoryVersion, 'id' | 'version' | 'createdAt'> & { version?: number }): Steps<DBStoryVersion> {
+	const [created] = yield* rows((executor) => {
+		const nextVersion = executor
+			.select({ v: sql<number>`coalesce(max(${s.storyVersion.version}), 0) + 1` })
+			.from(s.storyVersion)
+			.where(eq(s.storyVersion.storyId, values.storyId));
+		return executor
+			.insert(s.storyVersion)
+			.values({ ...values, version: version ?? sql`(${nextVersion})` })
+			.returning();
+	});
+	yield* write((executor) =>
+		executor.update(s.story).set({ updatedAt: new Date() }).where(eq(s.story.id, values.storyId)),
+	);
+	return created;
 }
 
 export async function deleteStory(storyId: string): Promise<void> {
@@ -490,6 +562,99 @@ export async function claimStandaloneStoryChat(storyId: string, chatId: string):
 		.returning({ id: s.story.id })
 		.execute();
 	return claimed.length > 0;
+}
+
+/**
+ * Hands a story to its new owner outside any chat, unless it left the chat it was in meanwhile. The chat it leaves
+ * and its slug there are kept, so that chat can still tell where the story went; a story that left the same chat
+ * under the same slug before no longer claims it.
+ */
+export async function detachStoryToOwner(
+	story: Pick<DBStory, 'id' | 'chatId' | 'slug'>,
+	owner: { userId: string; projectId: string; slug: string },
+	executor: DBExecutor = db,
+): Promise<boolean> {
+	const detached = await updateStoryToOwner(story, owner, executor).execute();
+	if (detached.length === 0) {
+		return false;
+	}
+	if (story.chatId) {
+		await releaseTransferredFromSlug(story, story.chatId, executor).execute();
+	}
+	return true;
+}
+
+export function detachStoryToOwnerSqlite(
+	story: Pick<DBStory, 'id' | 'chatId' | 'slug'>,
+	owner: { userId: string; projectId: string; slug: string },
+	transaction: DBTransaction,
+): boolean {
+	if (updateStoryToOwner(story, owner, transaction).all().length === 0) {
+		return false;
+	}
+	if (story.chatId) {
+		releaseTransferredFromSlug(story, story.chatId, transaction).run();
+	}
+	return true;
+}
+
+function updateStoryToOwner(
+	story: Pick<DBStory, 'id' | 'chatId' | 'slug'>,
+	owner: { userId: string; projectId: string; slug: string },
+	executor: DBExecutor,
+) {
+	const transferredFrom = story.chatId
+		? { transferredFromChatId: story.chatId, transferredFromSlug: story.slug }
+		: {};
+	return executor
+		.update(s.story)
+		.set({ ...owner, ...transferredFrom, chatId: null })
+		.where(and(eq(s.story.id, story.id), story.chatId ? eq(s.story.chatId, story.chatId) : isNull(s.story.chatId)))
+		.returning({ id: s.story.id });
+}
+
+function releaseTransferredFromSlug(story: Pick<DBStory, 'id' | 'slug'>, chatId: string, executor: DBExecutor) {
+	return executor
+		.update(s.story)
+		.set({ transferredFromChatId: null, transferredFromSlug: null })
+		.where(
+			and(
+				eq(s.story.transferredFromChatId, chatId),
+				eq(s.story.transferredFromSlug, story.slug),
+				ne(s.story.id, story.id),
+			),
+		);
+}
+
+export interface TransferredStory {
+	id: string;
+	ownerName: string;
+}
+
+export async function findStoryTransferredOutOfChat(chatId: string, slug: string): Promise<TransferredStory | null> {
+	const [row] = await db
+		.select({ id: s.story.id, ownerName: s.user.name })
+		.from(s.story)
+		.innerJoin(s.user, eq(s.user.id, s.story.userId))
+		.where(and(eq(s.story.transferredFromChatId, chatId), eq(s.story.transferredFromSlug, slug)))
+		.limit(1)
+		.execute();
+	return row ?? null;
+}
+
+export async function listOwnedStoryIdsInProject(userId: string, projectId: string): Promise<string[]> {
+	const rows = await db
+		.select({ id: s.story.id })
+		.from(s.story)
+		.leftJoin(s.chat, eq(s.story.chatId, s.chat.id))
+		.where(
+			or(
+				and(eq(s.chat.userId, userId), eq(s.chat.projectId, projectId)),
+				and(isNull(s.story.chatId), eq(s.story.userId, userId), eq(s.story.projectId, projectId)),
+			),
+		)
+		.execute();
+	return rows.map((row) => row.id);
 }
 
 export async function archiveStory(chatId: string, slug: string): Promise<void> {
@@ -616,8 +781,7 @@ export async function canUserAccessStory(storyId: string, userId: string): Promi
 }
 
 export async function updateStoryLiveSettings(
-	chatId: string,
-	slug: string,
+	storyId: string,
 	settings: {
 		isLive: boolean;
 		isLiveTextDynamic: boolean;
@@ -625,11 +789,55 @@ export async function updateStoryLiveSettings(
 		cacheScheduleDescription: string | null;
 	},
 ): Promise<void> {
+	await db.update(s.story).set(settings).where(eq(s.story.id, storyId)).execute();
+}
+
+export async function updateStoryAutoFix(
+	storyId: string,
+	values: Pick<DBStory, 'autoFixRefreshFailures'>,
+): Promise<void> {
+	await db.update(s.story).set(values).where(eq(s.story.id, storyId)).execute();
+}
+
+/** A successful refresh ends the failure streak, so the next one can be fixed again. */
+export async function clearStoryAutoFixAttempt(storyId: string): Promise<void> {
 	await db
 		.update(s.story)
-		.set(settings)
-		.where(and(eq(s.story.chatId, chatId), eq(s.story.slug, slug)))
+		.set({ autoFixAttemptedAt: null })
+		.where(and(eq(s.story.id, storyId), isNotNull(s.story.autoFixAttemptedAt)))
 		.execute();
+}
+
+/** Saved with its fix job, so a failed enqueue cannot spend the only attempt of a failure streak. */
+export async function recordStoryAutoFixAttempt(
+	storyId: string,
+	attemptedAt: Date,
+	fixJob: EnqueueOnceInput,
+): Promise<void> {
+	await runStepsInTransaction(function* () {
+		const [claimed] = yield* rows((executor) =>
+			executor
+				.update(s.story)
+				.set({ autoFixAttemptedAt: attemptedAt })
+				.where(
+					and(
+						eq(s.story.id, storyId),
+						eq(s.story.autoFixRefreshFailures, true),
+						eq(s.story.isLive, true),
+						isNull(s.story.archivedAt),
+						isNull(s.story.autoFixAttemptedAt),
+					),
+				)
+				.returning({ id: s.story.id }),
+		);
+		if (!claimed) {
+			return;
+		}
+		yield* call({
+			sync: (transaction) => enqueueOnceJob(fixJob, transaction),
+			promise: async (executor) => enqueueOnceJob(fixJob, executor),
+		});
+	});
 }
 
 type StoryVersionWithStory = DBStoryVersion &
@@ -678,6 +886,10 @@ export function getVersionByNumber(
 	);
 }
 
+export function getVersionById(storyId: string, storyVersionId: string): Promise<StoryVersionWithStory | null> {
+	return getStoryVersion(and(eq(s.story.id, storyId), eq(s.storyVersion.id, storyVersionId))!);
+}
+
 export function getVersionByStoryIdAndNumber(
 	storyId: string,
 	versionNumber: number,
@@ -703,6 +915,67 @@ export type StoryVersionChangeRow = Pick<DBStoryVersion, 'version' | 'origin' | 
 		isQuickQuestion: boolean;
 	} | null;
 };
+
+export async function getFirstVersionProvenance(
+	storyId: string,
+): Promise<Pick<DBStoryVersion, 'origin' | 'sourceChatId'> | null> {
+	const [row] = await db
+		.select({ origin: s.storyVersion.origin, sourceChatId: s.storyVersion.sourceChatId })
+		.from(s.storyVersion)
+		.where(eq(s.storyVersion.storyId, storyId))
+		.orderBy(asc(s.storyVersion.version))
+		.limit(1)
+		.execute();
+	return row ?? null;
+}
+
+export type FirstVersionProvenance = Pick<DBStoryVersion, 'origin' | 'source' | 'sourceChatId'> & {
+	isAskedThroughMcp: boolean;
+};
+
+/**
+ * Whether the user message that led to the version, the last one sent before it in the chat that created the story,
+ * came through MCP. Versions saved before their origin was recorded were made in the story's own chat.
+ */
+const isVersionAskedThroughMcp = sql<boolean>`(
+	select ${s.chatMessage.source} from ${s.chatMessage}
+	where ${s.chatMessage.chatId} = case when ${s.storyVersion.origin} is null then ${s.story.chatId} else ${s.storyVersion.sourceChatId} end
+	and ${s.chatMessage.role} = 'user'
+	and ${s.chatMessage.createdAt} <= ${s.storyVersion.createdAt}
+	order by ${s.chatMessage.createdAt} desc
+	limit 1
+) = 'mcp'`.mapWith(Boolean);
+
+export async function listFirstVersionProvenances(storyIds: string[]): Promise<Map<string, FirstVersionProvenance>> {
+	if (storyIds.length === 0) {
+		return new Map();
+	}
+	const firstVersions = db
+		.select({ storyId: s.storyVersion.storyId, minVersion: min(s.storyVersion.version).as('min_version') })
+		.from(s.storyVersion)
+		.where(inArray(s.storyVersion.storyId, storyIds))
+		.groupBy(s.storyVersion.storyId)
+		.as('first');
+	const rows = await db
+		.select({
+			storyId: s.storyVersion.storyId,
+			origin: s.storyVersion.origin,
+			source: s.storyVersion.source,
+			sourceChatId: s.storyVersion.sourceChatId,
+			isAskedThroughMcp: isVersionAskedThroughMcp,
+		})
+		.from(s.storyVersion)
+		.innerJoin(
+			firstVersions,
+			and(
+				eq(s.storyVersion.storyId, firstVersions.storyId),
+				eq(s.storyVersion.version, firstVersions.minVersion),
+			),
+		)
+		.innerJoin(s.story, eq(s.story.id, s.storyVersion.storyId))
+		.execute();
+	return new Map(rows.map(({ storyId, ...provenance }) => [storyId, provenance]));
+}
 
 /** Each version with its author and the chat it was made from, oldest first. */
 export async function listStoryVersionChanges(storyId: string): Promise<StoryVersionChangeRow[]> {
@@ -788,17 +1061,19 @@ export async function listStandaloneSlugsStartingWith(
 	return rows.map((row) => row.slug);
 }
 
-export async function updateLatestVersionCode(chatId: string, slug: string, code: string): Promise<void> {
-	const latest = await getLatestVersionByChatAndSlug(chatId, slug);
-	if (!latest) {
-		return;
-	}
-
-	await db
+/** Leaves the code alone once a newer version exists, so a rewrite of an older version never replaces it. */
+export async function updateVersionCodeIfLatest(storyId: string, versionId: string, code: string): Promise<boolean> {
+	const latestVersionNumber = db
+		.select({ version: max(latestStoryVersion.version) })
+		.from(latestStoryVersion)
+		.where(eq(latestStoryVersion.storyId, storyId));
+	const updated = await db
 		.update(s.storyVersion)
 		.set({ code })
-		.where(and(eq(s.storyVersion.storyId, latest.storyId), eq(s.storyVersion.version, latest.version)))
+		.where(and(eq(s.storyVersion.id, versionId), eq(s.storyVersion.version, latestVersionNumber)))
+		.returning({ id: s.storyVersion.id })
 		.execute();
+	return updated.length > 0;
 }
 
 export function getStoryDataCacheByChatAndSlug(chatId: string, slug: string): Promise<DBStoryDataCache | null> {
@@ -832,56 +1107,41 @@ export async function getStoryQueryDataByStoryIds(
 	return new Map(rows.map((row) => [row.storyId, row.queryData]));
 }
 
-export async function upsertStoryDataCache(
-	chatId: string,
-	slug: string,
-	queryData: Record<string, { data: unknown[]; columns: string[] }>,
-	querySources: StoryQuerySources,
-	analysisResults?: Record<string, string> | null,
-): Promise<DBStoryDataCache> {
-	const story = await getStoryByChatAndSlug(chatId, slug);
-	if (!story) {
-		throw new Error(`Story not found: ${chatId}/${slug}`);
-	}
-
-	const [row] = await db
-		.insert(s.storyDataCache)
-		.values({
-			storyId: story.id,
-			queryData,
-			querySources,
-			analysisResults: analysisResults ?? null,
-			cachedAt: new Date(),
-		})
-		.onConflictDoUpdate({
-			target: s.storyDataCache.storyId,
-			set: {
-				queryData,
-				querySources,
-				analysisResults: analysisResults ?? null,
-				cachedAt: new Date(),
-			},
-		})
-		.returning()
-		.execute();
-
-	return row;
-}
-
 export async function upsertStoryDataCacheByStoryId(
 	storyId: string,
 	queryData: Record<string, { data: unknown[]; columns: string[] }>,
 	analysisResults?: Record<string, string> | null,
+	querySources: StoryQuerySources | null = null,
+	executor: DBExecutor = db,
 ): Promise<void> {
+	await upsertStoryDataCache(storyId, queryData, analysisResults, querySources, executor).execute();
+}
+
+export function upsertStoryDataCacheByStoryIdSqlite(
+	storyId: string,
+	queryData: Record<string, { data: unknown[]; columns: string[] }>,
+	analysisResults: Record<string, string> | null | undefined,
+	querySources: StoryQuerySources | null,
+	transaction: DBTransaction,
+): void {
+	upsertStoryDataCache(storyId, queryData, analysisResults, querySources, transaction).run();
+}
+
+function upsertStoryDataCache(
+	storyId: string,
+	queryData: Record<string, { data: unknown[]; columns: string[] }>,
+	analysisResults: Record<string, string> | null | undefined,
+	querySources: StoryQuerySources | null,
+	executor: DBExecutor,
+) {
 	const narratives = analysisResults === undefined ? {} : { analysisResults };
-	await db
+	return executor
 		.insert(s.storyDataCache)
-		.values({ storyId, queryData, querySources: null, cachedAt: new Date(), ...narratives })
+		.values({ storyId, queryData, querySources, cachedAt: new Date(), ...narratives })
 		.onConflictDoUpdate({
 			target: s.storyDataCache.storyId,
-			set: { queryData, querySources: null, cachedAt: new Date(), ...narratives },
-		})
-		.execute();
+			set: { queryData, querySources, cachedAt: new Date(), ...narratives },
+		});
 }
 
 /** Frozen narratives are saved with a snapshot (no query sources), unlike the ones a live refresh generates. */
@@ -931,22 +1191,6 @@ export async function getSqlQueriesByIds(
 	return executeSqlQueries.getLatestSqlQueriesByIds(chatId, queryIds);
 }
 
-export async function getSqlQueryById(
-	chatId: string,
-	queryId: string,
-): Promise<executeSqlQueries.StoredSqlQuery | null> {
-	const part = await executeSqlQueries.getExecuteSqlPartByQueryIdInChat(chatId, queryId);
-	if (!part) {
-		return null;
-	}
-	return {
-		sqlQuery: part.toolInput.sql_query,
-		...(part.toolInput.database_id && { databaseId: part.toolInput.database_id }),
-		adminMode: part.adminMode,
-		...(part.semanticQuery && { semanticQuery: part.semanticQuery }),
-	};
-}
-
 async function queryStoriesWithLatestVersion(
 	whereCondition: SQL,
 	options?: { archived?: boolean; limit?: number },
@@ -992,43 +1236,38 @@ async function queryStoriesWithLatestVersion(
 	return query.execute();
 }
 
-async function assertBasedOnLatestVersion(
-	storyId: string,
-	basedOnVersion: number,
-	executor: DBExecutor,
-): Promise<void> {
-	const [latest] = await executor
-		.select({ version: s.storyVersion.version })
-		.from(s.storyVersion)
-		.where(eq(s.storyVersion.storyId, storyId))
-		.orderBy(desc(s.storyVersion.version))
-		.limit(1)
-		.execute();
+function* assertBasedOnLatestVersion(storyId: string, basedOnVersion: number): Steps<void> {
+	const [latest] = yield* rows((executor) =>
+		executor
+			.select({ version: s.storyVersion.version })
+			.from(s.storyVersion)
+			.where(eq(s.storyVersion.storyId, storyId))
+			.orderBy(desc(s.storyVersion.version))
+			.limit(1),
+	);
 	if ((latest?.version ?? 0) !== basedOnVersion) {
 		throw new StoryVersionConflictError();
 	}
 }
 
-async function getOrCreateStory(
-	data: { chatId: string; slug: string; title: string },
-	executor: DBExecutor = db,
-): Promise<DBStory> {
-	const existing = await getStoryByChatAndSlug(data.chatId, data.slug, executor);
+function* getOrCreateStory(data: { chatId: string; slug: string; title: string }): Steps<DBStory> {
+	const existing = yield* getStoryByChatAndSlugSteps(data.chatId, data.slug);
 	if (existing) {
 		return existing;
 	}
 
-	await executor
-		.insert(s.story)
-		.values({ chatId: data.chatId, slug: data.slug, title: data.title })
-		.onConflictDoNothing({ target: [s.story.chatId, s.story.slug] })
-		.execute();
+	yield* write((executor) =>
+		executor
+			.insert(s.story)
+			.values({ chatId: data.chatId, slug: data.slug, title: data.title })
+			.onConflictDoNothing({ target: [s.story.chatId, s.story.slug] }),
+	);
 
-	const row = await getStoryByChatAndSlug(data.chatId, data.slug, executor);
-	if (!row) {
+	const story = yield* getStoryByChatAndSlugSteps(data.chatId, data.slug);
+	if (!story) {
 		throw new Error(`Failed to create or retrieve story: ${data.chatId}/${data.slug}`);
 	}
-	return row;
+	return story;
 }
 
 async function getOrCreateStandaloneStory(data: {

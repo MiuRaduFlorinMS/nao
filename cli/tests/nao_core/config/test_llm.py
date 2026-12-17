@@ -172,6 +172,13 @@ def test_budget_requires_a_positive_limit():
         BudgetConfig(period=BudgetPeriod.MONTH)
 
 
+def test_a_model_declares_its_context_window():
+    assert ModelConfig(id="acsw@azure/gpt-6-sol", context_window=1_050_000).context_window == 1_050_000
+    assert ModelConfig(id="gpt-6-sol").context_window is None
+    with pytest.raises(ValueError, match="greater than 0"):
+        ModelConfig(id="gpt-6-sol", context_window=0)
+
+
 def test_costs_are_resolved_per_model():
     config = LLMConfig(
         providers=[
@@ -361,21 +368,6 @@ def test_prompt_config_skips_annotation_model_when_disabled(mock_select, mock_te
     assert config.annotation_model is None
     assert "annotation_model" not in config.model_dump(exclude_none=True)
     assert mock_text.call_count == 1
-
-
-@patch("nao_core.config.llm.ask_confirm", return_value=False)
-@patch("nao_core.config.llm.ask_text")
-@patch("nao_core.config.llm.ask_select")
-def test_prompt_config_prompts_annotation_model_when_enabled(mock_select, mock_text, _mock_confirm):
-    """promptConfig should ask for annotation model when enabled."""
-    mock_select.return_value = "openai"
-    mock_text.side_effect = ["sk-test-key", "gpt-4.1"]
-
-    config = LLMConfig.promptConfig(prompt_annotation_model=True)
-
-    assert config.providers[0].provider == LLMProvider.OPENAI
-    assert config.annotation_model == "gpt-4.1"
-    assert mock_text.call_count == 2
 
 
 @patch("nao_core.config.llm.ask_confirm", side_effect=[True, False])

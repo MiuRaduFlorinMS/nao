@@ -1,24 +1,33 @@
+import { TRPCError } from '@trpc/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createTestCaller } from '../helpers/trpc-caller';
 
 const mocks = vi.hoisted(() => ({
 	ContextProjectResolutionError: class ContextProjectResolutionError extends Error {},
+	tryApplyProjectGroupsFile: vi.fn(),
+	assertRepositoryEditable: vi.fn(),
 	completeActivity: vi.fn(),
 	connectContextRepository: vi.fn(),
+	disconnectContextRepository: vi.fn(),
+	createDraftFile: vi.fn(),
 	failActivity: vi.fn(),
 	getContextFileDiff: vi.fn(),
+	getContextRecommendationConfig: vi.fn(),
 	getFileTree: vi.fn(),
 	getGithubToken: vi.fn(),
 	getGitlabToken: vi.fn(),
+	hasContextRepository: vi.fn(),
 	listUserGroups: vi.fn(),
 	getHistoricalContextDiffActions: vi.fn(),
 	getContextRepositoryStatus: vi.fn(),
 	getUserRoleInProject: vi.fn(),
 	listContextPullActivities: vi.fn(),
 	loggerWarn: vi.fn(),
+	moveNaoDraftToWorktree: vi.fn(),
 	pullLiveContext: vi.fn(),
 	readFileContent: vi.fn(),
+	readManagedGithubRepositoryFullName: vi.fn(),
 	resolveContextExplorerGit: vi.fn(),
 	resolveContextExplorerGitSafely: vi.fn(),
 	resolveContextRepository: vi.fn(),
@@ -40,6 +49,9 @@ vi.mock('../../src/queries/activity.queries', () => ({
 	failActivity: mocks.failActivity,
 	listContextPullActivities: mocks.listContextPullActivities,
 	startContextPullActivity: mocks.startContextPullActivity,
+	failInterruptedProjectSyncActivities: vi.fn(),
+	getLatestUserProjectSync: vi.fn(async () => null),
+	getRunningProjectSync: vi.fn(async () => null),
 }));
 
 vi.mock('../../src/queries/project.queries', () => ({
@@ -53,6 +65,9 @@ vi.mock('../../src/queries/project.queries', () => ({
 	getUserRoleInProject: mocks.getUserRoleInProject,
 }));
 
+vi.mock('../../src/queries/context-recommendation.queries', () => ({
+	getConfig: mocks.getContextRecommendationConfig,
+}));
 vi.mock('../../src/queries/user.queries', () => ({
 	getGithubToken: mocks.getGithubToken,
 	getGitlabToken: mocks.getGitlabToken,
@@ -63,8 +78,13 @@ vi.mock('../../src/services/user-group-availability.service', () => ({
 }));
 
 vi.mock('../../src/services/cloud-billing-access.service', () => ({
+	resolveSeatedProjectRole: async (_project: unknown, _userId: string, role: unknown) => role,
 	assertOrganizationCloudBillingAccess: vi.fn(),
 	assertProjectCloudBillingAccess: vi.fn(),
+}));
+
+vi.mock('../../src/services/groups-config-apply.service', () => ({
+	tryApplyProjectGroupsFile: mocks.tryApplyProjectGroupsFile,
 }));
 
 vi.mock('../../src/services/sso-group-mapping.service', () => ({
@@ -72,6 +92,7 @@ vi.mock('../../src/services/sso-group-mapping.service', () => ({
 }));
 
 vi.mock('../../src/services/context-explorer.service', () => ({
+	createDraftFile: mocks.createDraftFile,
 	getFileTree: mocks.getFileTree,
 	MAX_CONTEXT_FILE_SIZE: 1024 * 1024,
 	readFileContent: mocks.readFileContent,
@@ -86,7 +107,7 @@ vi.mock('../../src/services/context-explorer-git.service', () => ({
 	createContextBranchAndCommit: vi.fn(),
 	discardAllContextChanges: vi.fn(),
 	discardContextFileChange: vi.fn(),
-	disconnectContextRepository: vi.fn(),
+	disconnectContextRepository: mocks.disconnectContextRepository,
 	getChangedContextFiles: vi.fn(),
 	getContextFileDiff: mocks.getContextFileDiff,
 	getContextRepositoryStatus: mocks.getContextRepositoryStatus,
@@ -104,6 +125,22 @@ vi.mock('../../src/services/context-explorer-pr.service', () => ({
 	pushContextExplorerBranch: vi.fn(),
 }));
 
+vi.mock('../../src/services/managed-github-repository', () => ({
+	assertRepositoryEditable: mocks.assertRepositoryEditable,
+	readManagedGithubRepositoryFullName: mocks.readManagedGithubRepositoryFullName,
+}));
+
+vi.mock('../../src/services/nao-draft.service', () => ({
+	discardAllNaoDraftFiles: vi.fn(),
+	discardNaoDraftFile: vi.fn(),
+	getNaoDraftFileDiff: vi.fn(),
+	getNaoDraftFileTree: vi.fn(),
+	hasContextRepository: mocks.hasContextRepository,
+	listNaoDraftChanges: vi.fn(),
+	moveNaoDraftToWorktree: mocks.moveNaoDraftToWorktree,
+	searchNaoDraftContents: vi.fn(),
+}));
+
 vi.mock('../../src/utils/context-repo', () => ({
 	ContextProjectResolutionError: mocks.ContextProjectResolutionError,
 	resolveContextRepository: mocks.resolveContextRepository,
@@ -113,6 +150,7 @@ vi.mock('../../src/utils/context-repo', () => ({
 
 import { contextExplorerRoutes } from '../../src/trpc/context-explorer.routes';
 import { router } from '../../src/trpc/trpc';
+import { encryptSecret } from '../../src/utils/encryption';
 
 const testRouter = router(contextExplorerRoutes);
 const caller = createTestCaller(testRouter);
@@ -124,6 +162,9 @@ beforeEach(() => {
 	vi.resetAllMocks();
 	mocks.getUserRoleInProject.mockResolvedValue('admin');
 	mocks.getGithubToken.mockResolvedValue('github-token');
+	mocks.getContextRecommendationConfig.mockResolvedValue(null);
+	mocks.hasContextRepository.mockResolvedValue(true);
+	mocks.readManagedGithubRepositoryFullName.mockResolvedValue(null);
 	mocks.resolveContextRepository.mockResolvedValue({ provider: 'github' });
 });
 
@@ -137,6 +178,19 @@ describe('context explorer repository connection', () => {
 			branch: 'main',
 			connectionType: 'linked-existing-commit',
 		});
+		mocks.resolveContextExplorerGitSafely.mockResolvedValue({
+			status: 'available',
+			repo: { worktreeRoot: '/worktrees/user-id' },
+		});
+	});
+
+	it('carries the edits the user saved in nao into their worktree of the connected repository', async () => {
+		await caller.connectRepository({ provider: 'github', repoFullName: 'nao/context' });
+
+		expect(mocks.moveNaoDraftToWorktree).toHaveBeenCalledWith(
+			{ projectId: 'project-id', userId: 'user-id' },
+			{ worktreeRoot: '/worktrees/user-id' },
+		);
 	});
 
 	it('connects a GitHub repository with the GitHub token', async () => {
@@ -150,6 +204,19 @@ describe('context explorer repository connection', () => {
 				repoFullName: 'nao/context',
 				token: 'github-token',
 			}),
+		);
+	});
+
+	it("connects a GitHub repository with the project's shared token instead of the user's", async () => {
+		mocks.getContextRecommendationConfig.mockResolvedValue({
+			encryptedGithubAccessToken: encryptSecret('shared-token'),
+		});
+
+		await caller.connectRepository({ provider: 'github', repoFullName: 'nao/context' });
+
+		expect(mocks.getGithubToken).not.toHaveBeenCalled();
+		expect(mocks.connectContextRepository).toHaveBeenCalledWith(
+			expect.objectContaining({ provider: 'github', token: 'shared-token' }),
 		);
 	});
 
@@ -183,23 +250,50 @@ describe('context explorer repository connection', () => {
 		});
 		expect(mocks.connectContextRepository).not.toHaveBeenCalled();
 	});
+
+	it('refuses to change the repository of a nao-managed project', async () => {
+		mocks.assertRepositoryEditable.mockRejectedValue(new TRPCError({ code: 'FORBIDDEN', message: 'Managed' }));
+
+		await expect(
+			caller.connectRepository({ provider: 'github', repoFullName: 'someone/repo' }),
+		).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(caller.disconnectRepository()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+		expect(mocks.assertRepositoryEditable).toHaveBeenCalledWith('/tmp/nao-project');
+		expect(mocks.connectContextRepository).not.toHaveBeenCalled();
+		expect(mocks.disconnectContextRepository).not.toHaveBeenCalled();
+	});
+
+	it('reports nao-managed projects only when no repository is connected', async () => {
+		mocks.readManagedGithubRepositoryFullName.mockResolvedValue('nao-org/nao-project');
+		mocks.getContextRepositoryStatus.mockResolvedValueOnce({ gitUnavailableReason: 'no-repo' });
+		mocks.getContextRepositoryStatus.mockResolvedValueOnce({ gitUnavailableReason: null });
+
+		await expect(caller.getRepositoryStatus()).resolves.toMatchObject({ isManagedRepository: true });
+		await expect(caller.getRepositoryStatus()).resolves.toMatchObject({ isManagedRepository: false });
+	});
 });
 
 describe('context explorer file access', () => {
-	it('returns the source file tree without resolving Git', async () => {
+	it("builds the file tree from the user's context access", async () => {
 		const entries = [
 			{ name: 'folder', path: '/folder', type: 'directory', children: [] },
 			{ name: 'nao_config.yaml', path: '/nao_config.yaml', type: 'file' },
 		];
+		const git = { status: 'unavailable', reason: 'git-unavailable', message: 'Unavailable', repo: null };
 		mocks.getFileTree.mockResolvedValue(entries);
-		mocks.resolveContextExplorerGit.mockRejectedValue(new Error('clone failed'));
-		mocks.resolveContextExplorerGitSafely.mockRejectedValue(new Error('clone failed'));
+		mocks.resolveContextExplorerGitSafely.mockResolvedValue(git);
 
-		await expect(caller.getFileTree()).resolves.toEqual({ entries });
+		await expect(caller.getFileTree()).resolves.toEqual({ entries, isManagedRepository: false });
 
-		expect(mocks.getFileTree).toHaveBeenCalledWith('/tmp/nao-project');
+		expect(mocks.getFileTree).toHaveBeenCalledWith(
+			expect.objectContaining({
+				projectFolder: '/tmp/nao-project',
+				git,
+				managedRepository: null,
+			}),
+		);
 		expect(mocks.resolveContextExplorerGit).not.toHaveBeenCalled();
-		expect(mocks.resolveContextExplorerGitSafely).not.toHaveBeenCalled();
 	});
 
 	it('uses safe Git resolution for reads and strict resolution for writes', async () => {
@@ -243,6 +337,46 @@ describe('context explorer file access', () => {
 			'0'.repeat(64),
 			expect.objectContaining({ git: availableGit }),
 		);
+	});
+
+	it('creates a skill owned by its author in the user changes', async () => {
+		const availableGit = { status: 'available', repo: {}, context: {} };
+		mocks.resolveContextExplorerGit.mockResolvedValue(availableGit);
+		mocks.createDraftFile.mockResolvedValue({ hash: 'hash' });
+
+		await expect(caller.createSkill({ name: 'weekly-sales', description: 'Weekly: sales' })).resolves.toEqual({
+			path: '/agent/skills/weekly-sales.md',
+		});
+
+		expect(mocks.createDraftFile).toHaveBeenCalledWith(
+			'/agent/skills/weekly-sales.md',
+			expect.stringMatching(
+				/^---\nname: weekly-sales\ndescription: "Weekly: sales"\nowner: user-id@example\.com\n---\n/,
+			),
+			expect.objectContaining({ git: availableGit }),
+		);
+	});
+
+	it('writes the instructions given in the dialog as the body of the skill', async () => {
+		mocks.resolveContextExplorerGit.mockResolvedValue({ status: 'available', repo: {}, context: {} });
+		mocks.createDraftFile.mockResolvedValue({ hash: 'hash' });
+
+		await caller.createSkill({
+			name: 'weekly-sales',
+			description: 'Weekly sales.',
+			body: 'Sum net sales by week.',
+		});
+
+		expect(mocks.createDraftFile).toHaveBeenCalledWith(
+			'/agent/skills/weekly-sales.md',
+			expect.stringMatching(/---\n\nSum net sales by week\.\n$/),
+			expect.anything(),
+		);
+	});
+
+	it.each(['../RULES', 'Weekly Sales', 'skills/nested', '-leading'])('rejects the skill name %s', async (name) => {
+		await expect(caller.createSkill({ name, description: '' })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+		expect(mocks.createDraftFile).not.toHaveBeenCalled();
 	});
 
 	it('passes validated historical commit ranges to the file diff service', async () => {
@@ -301,6 +435,13 @@ describe('context explorer file access', () => {
 	])('rejects invalid or partial historical commit ranges', async (input) => {
 		await expect(caller.getFileDiff(input)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
 		expect(mocks.getContextFileDiff).not.toHaveBeenCalled();
+	});
+
+	it.each(['', '   ', `${'a'.repeat(310)}@example.com`])('rejects %j as the owner of a table', async (owner) => {
+		await expect(
+			caller.applyOwnerToTableFiles({ path: '/databases/table=orders/columns.md', owner }),
+		).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+		expect(mocks.resolveContextExplorerGit).not.toHaveBeenCalled();
 	});
 });
 

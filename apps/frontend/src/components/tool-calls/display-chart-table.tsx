@@ -7,14 +7,14 @@ import { FilePlus, Pencil } from 'lucide-react';
 import { DataTableCard } from '../data-table-card';
 import { Button } from '../ui/button';
 import { ToolCallWrapper } from './tool-call-wrapper';
-import { TableFormatEditDialog } from './display-table-edit-dialog';
+import { LazyTableFormatEditDialog } from './lazy-edit-dialogs';
 import type { ColumnConditionalFormats } from '@nao/shared/conditional-formatting';
 import type { displayChart } from '@nao/shared/tools';
 import type { UIMessage, UIToolPart } from '@nao/backend/chat';
-import { useAgentMessagesGetter, useOptionalAgentContext } from '@/contexts/agent.provider';
+import { useAgentMessagesGetter, useAgentRunning, useOptionalAgentActions } from '@/contexts/agent.provider';
 import { useChatId } from '@/hooks/use-chat-id';
-import { useSidePanel } from '@/contexts/side-panel';
-import { StoryViewer } from '@/components/side-panel/story-viewer';
+import { useSidePanelActions } from '@/contexts/side-panel';
+import { LazyStoryViewer } from '@/components/side-panel/lazy-story-viewer';
 import { useStoryIds } from '@/hooks/use-story-ids';
 import { useSourceQuery } from '@/hooks/use-source-query';
 import { useAppendCustomStoryBlock } from '@/hooks/use-append-custom-story-block';
@@ -30,15 +30,16 @@ interface DisplayChartTableProps {
 }
 
 export function DisplayChartTable({ config, outputError, toolCallId }: DisplayChartTableProps) {
-	const agent = useOptionalAgentContext();
+	const agent = useOptionalAgentActions();
+	const isAgentRunning = useAgentRunning();
 	const getMessages = useAgentMessagesGetter();
 	const chatId = useChatId();
 	const queryClient = useQueryClient();
-	const { open: openSidePanel, currentStorySlug, currentStoryTabIndex, isVisible } = useSidePanel();
+	const { open: openSidePanel, getState: getSidePanelState } = useSidePanelActions();
 	const [isEditOpen, setIsEditOpen] = useState(false);
 
 	const storyIds = useStoryIds();
-	const isEditable = Boolean(agent && !agent.isReadonly && !agent.isRunning);
+	const isEditable = Boolean(agent && !agent.isReadonly && !isAgentRunning);
 	const isPersistingRef = useRef(false);
 	const { sourceData, isLoadingRows } = useSourceQuery(config?.query_id);
 
@@ -80,6 +81,7 @@ export function DisplayChartTable({ config, outputError, toolCallId }: DisplayCh
 	);
 
 	const handleAddToStory = useCallback(async () => {
+		const { isVisible, currentStorySlug, currentStoryTabIndex } = getSidePanelState();
 		const latestStoryId = storyIds[storyIds.length - 1];
 		const usingVisibleStory = Boolean(isVisible && currentStorySlug && storyIds.includes(currentStorySlug));
 		const targetId = usingVisibleStory ? currentStorySlug! : latestStoryId;
@@ -111,7 +113,7 @@ export function DisplayChartTable({ config, outputError, toolCallId }: DisplayCh
 				},
 			});
 			if (!usingVisibleStory) {
-				openSidePanel(<StoryViewer chatId={chatId} storySlug={targetId} />, targetId);
+				openSidePanel(<LazyStoryViewer chatId={chatId} storySlug={targetId} />, targetId);
 			}
 			return;
 		}
@@ -132,22 +134,11 @@ export function DisplayChartTable({ config, outputError, toolCallId }: DisplayCh
 
 		if (!usingVisibleStory) {
 			openSidePanel(
-				<StoryViewer chatId={chatId} storySlug={targetId} initialTabIndex={openTabIndex} />,
+				<LazyStoryViewer chatId={chatId} storySlug={targetId} initialTabIndex={openTabIndex} />,
 				targetId,
 			);
 		}
-	}, [
-		storyIds,
-		isVisible,
-		currentStorySlug,
-		chatId,
-		config,
-		queryClient,
-		currentStoryTabIndex,
-		addToStory,
-		addToCustomStory,
-		openSidePanel,
-	]);
+	}, [storyIds, getSidePanelState, chatId, config, queryClient, addToStory, addToCustomStory, openSidePanel]);
 	const headerActions = useMemo(
 		() =>
 			isEditable ? (
@@ -234,8 +225,8 @@ export function DisplayChartTable({ config, outputError, toolCallId }: DisplayCh
 				</div>
 			)}
 
-			{isEditable && (
-				<TableFormatEditDialog
+			{isEditable && isEditOpen && (
+				<LazyTableFormatEditDialog
 					open={isEditOpen}
 					onOpenChange={setIsEditOpen}
 					columns={columns}

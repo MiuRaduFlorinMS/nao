@@ -43,6 +43,7 @@ vi.mock('@/main', () => ({
 		},
 		testRun: {
 			getModelStats: { queryOptions: () => ({ queryKey: ['model-stats'], queryFn: () => [] }) },
+			listUpstreamRepos: { queryOptions: () => ({ queryKey: ['upstream-repos'], queryFn: () => [] }) },
 			getDefaultReasoningEfforts: {
 				queryOptions: () => ({ queryKey: ['default-reasoning-efforts'], queryFn: () => [] }),
 			},
@@ -73,19 +74,37 @@ vi.mock('@/main', () => ({
 			},
 			getTestHistory: { queryKey: () => ['test-history'] },
 			getRun: { queryKey: () => ['test-run'] },
+			listSchedules: {
+				queryOptions: () => ({
+					queryKey: ['test-schedules'],
+					queryFn: () => ({ schedules: [], timezone: 'UTC' }),
+				}),
+			},
 		},
 		contextExplorer: {
 			getChangedFiles: { queryOptions: () => ({ queryKey: ['changed-files'], queryFn: () => [] }) },
+			getRepositoryStatus: {
+				queryOptions: () => ({ queryKey: ['repository-status'], queryFn: () => ({ branches: null }) }),
+			},
 		},
 	},
 }));
 
+const RUNNING_RUN = { id: 'run-1', status: 'running', trigger: 'comparison', completedAttempts: 1, totalAttempts: 4 };
+const QUEUED_RUN = {
+	id: 'run-2',
+	status: 'queued',
+	trigger: 'manual',
+	selection: ['revenue.yml'],
+	completedAttempts: 0,
+	totalAttempts: 1,
+	createdAt: new Date(),
+};
+
 describe('TestDrawerLayout', () => {
 	beforeEach(() => {
 		localStorage.clear();
-		mocks.listRuns.mockResolvedValue([
-			{ id: 'run-1', status: 'running', trigger: 'comparison', completedAttempts: 1, totalAttempts: 4 },
-		]);
+		mocks.listRuns.mockResolvedValue([RUNNING_RUN]);
 	});
 
 	afterEach(cleanup);
@@ -113,11 +132,20 @@ describe('TestDrawerLayout', () => {
 		expect(screen.getByRole('button', { name: 'Models to test' }).textContent).toBe('claude-sonnet-5');
 	});
 
-	it('offers to cancel the run in progress from the bar', async () => {
+	it('lists the active runs from the bar, with who started them, while more runs can be queued', async () => {
+		mocks.listRuns.mockResolvedValue([
+			{ ...RUNNING_RUN, triggeredByName: 'Christophe', threads: 3 },
+			{ ...QUEUED_RUN, triggeredByName: 'Marie', threads: 3 },
+		]);
 		renderDrawer({});
 
-		expect(await screen.findByRole('button', { name: 'Cancel run' })).toBeTruthy();
-		expect(screen.queryByRole('button', { name: 'Run 3 tests' })).toBeNull();
+		fireEvent.click(await screen.findByRole('button', { name: 'Comparing 1/4 · 1 queued' }));
+
+		expect(screen.getByText('· Christophe')).toBeTruthy();
+		expect(screen.getByText('· Marie')).toBeTruthy();
+		expect(screen.getByText('queued #1')).toBeTruthy();
+		expect(screen.getAllByRole('button', { name: 'Cancel the run' })).toHaveLength(2);
+		expect(screen.getByRole('button', { name: 'Run 3 tests' }).hasAttribute('disabled')).toBe(false);
 	});
 
 	it('switches to another tab, but not to the one already shown', () => {

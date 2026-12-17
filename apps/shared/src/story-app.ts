@@ -1,6 +1,7 @@
 import type { ChartType } from './chart-types';
 import type { ColumnConditionalFormats } from './conditional-formatting';
 import type { KeydownSnapshot, Shortcut } from './keyboard-shortcut';
+import type { MapFeatureCollection } from './map';
 import type { StoryModel, StoryModelRequest, StoryModelResult } from './story-models';
 import type { StoryQueryFilters, StoryQueryInputs } from './story-query-inputs';
 import type { StoryTheme } from './story-theme';
@@ -48,6 +49,8 @@ export interface StoryHtmlApi {
 	model(request: StoryModelRequest, options?: { fresh?: boolean }): Promise<StoryModelResult>;
 	querySql(queryId: string): Promise<string>;
 	narratives(): Promise<StoryNarratives>;
+	mapBoundary(key: string): Promise<StoryMapBoundary>;
+	image(src: string): Promise<string>;
 	theme(): StoryTheme | null;
 	onTheme(listener: (theme: StoryTheme) => void): () => void;
 	isExport(): boolean;
@@ -115,21 +118,70 @@ export const STORY_RUNTIME_MODULES: Record<StoryAppAllowedImport | typeof STORY_
 
 export type CustomStoryViewerAccess = { kind: 'sharedChat'; shareId: string } | { kind: 'replay'; chatId: string };
 
+export const STORY_QUERY_ACCESS_DENIED_MESSAGE = 'Query data is unavailable with your current access.';
+export const STORY_OFFLINE_QUERY_MESSAGE =
+	'This copy of the story only holds the rows it was saved with: open it in nao to filter or query them.';
+
 export interface StoryQueryResult {
 	columns: string[];
 	data: unknown[];
+	accessDenied?: true;
 }
 
 /** Narrative id → text regenerated from the latest data */
 export type StoryNarratives = Record<string, string>;
 
+export interface StoryMapBoundary {
+	geojson: MapFeatureCollection;
+	joinProperties: string[];
+}
+
+/** Boundary keys a story's sources load, found by name so a downloaded story carries only the sets it uses. */
+const STORY_MAP_BOUNDARY_CALL_PATTERN = /\b(?:useMapBoundary|mapBoundary)\s*\(\s*(['"`])([a-z0-9_]+)\1/g;
+
+export const extractStoryMapBoundaryKeys = (sources: string[]): string[] => {
+	const keys = new Set<string>();
+	for (const source of sources) {
+		for (const match of source.matchAll(STORY_MAP_BOUNDARY_CALL_PATTERN)) {
+			keys.add(match[2]);
+		}
+	}
+	return [...keys];
+};
+
+/** The boundary sets a downloaded story may carry in total, leaving room for the rest of a download capped at 24 MB. */
+export const MAX_STORY_EXPORT_BOUNDARY_BYTES = 12 * 1024 * 1024;
+
+/** Keeps sets in order while they fit the download budget, so a story using several large sets still downloads. */
+export const fitMapBoundariesInExport = (
+	boundaries: [string, StoryMapBoundary][],
+): Record<string, StoryMapBoundary> => {
+	const encoder = new TextEncoder();
+	let remainingBytes = MAX_STORY_EXPORT_BOUNDARY_BYTES;
+	const kept = boundaries.filter(([, boundary]) => {
+		const bytes = encoder.encode(JSON.stringify(boundary)).byteLength;
+		if (bytes > remainingBytes) {
+			return false;
+		}
+		remainingBytes -= bytes;
+		return true;
+	});
+	return Object.fromEntries(kept);
+};
+
+export const STORY_NARRATIVES_REDACT_MISSING_KEY = '__nao_redact_missing_narratives__';
+
 export interface StoryExportData {
 	queries: Record<string, StoryQueryResult>;
 	/** Rows of the filtered queries and story SQL the viewer saw, by request key, so a download shows the same. */
 	requests?: Record<string, StoryQueryResult>;
+	/** A thumbnail: a filtered query without matching `requests` shows its saved rows instead of an error. */
+	isPreview?: boolean;
 	narratives: StoryNarratives;
 	state?: StoryStateSnapshot;
 	chartPlugins?: Record<string, string>;
+	mapBoundaries?: Record<string, StoryMapBoundary>;
+	images?: Record<string, string>;
 }
 
 /** `user` rows are each viewer's own state; `project` rows are the state every viewer reads and writes together. */
@@ -168,6 +220,9 @@ export const STORY_PRINT_FLAG = '__naoStoryPrint';
 
 /** Set on `<html>` while a printed story lays out a deck: the PDF renderer then prints one slide per page. */
 export const STORY_PRINT_SLIDES_ATTRIBUTE = 'data-nao-print-slides';
+
+/** Set on `<html>` to the number of chart plugins still drawing, which the PDF renderer waits for. */
+export const STORY_PENDING_CHARTS_ATTRIBUTE = 'data-nao-pending-charts';
 
 /** Set to the printed Canvas dimensions, as `{width}x{height}`. */
 export const STORY_PRINT_CANVAS_ATTRIBUTE = 'data-nao-print-canvas';
@@ -224,6 +279,12 @@ export interface StoryBlockEditPayload extends StoryBlockEditRequest {
 	colors: StoryBlockColors;
 }
 
+/** A chart plugin saving its settings into the `settings` prop of its block, as a new story version. */
+export interface StoryChartSettingsSave {
+	block: StoryKitBlockRef & { component: 'Chart' };
+	settings: unknown;
+}
+
 export interface StoryKitBlockChange {
 	component?: StoryKitEditableBlock;
 	set: Record<string, unknown>;
@@ -242,7 +303,7 @@ export type StoryFrameMessage =
 	| { type: 'nao-story:models'; requestId: string }
 	| { type: 'nao-story:model'; requestId: string; request: StoryModelRequest; fresh?: boolean }
 	| { type: 'nao-story:narratives'; requestId: string }
-	| { type: 'nao-story:error'; message: string; stack?: string }
+	| { type: 'nao-story:error'; message: string; stack?: string; source?: 'runtime' | 'console' }
 	| { type: 'nao-story:copy-table'; columns: string[]; rows: Record<string, unknown>[] }
 	| {
 			type: 'nao-story:export-table';
@@ -253,12 +314,16 @@ export type StoryFrameMessage =
 	  }
 	| ({ type: 'nao-story:edit-block' } & StoryBlockEditPayload)
 	| ({ type: 'nao-story:edit-table-format' } & StoryTableFormatEditRequest)
+	| ({ type: 'nao-story:save-chart-settings'; requestId: string } & StoryChartSettingsSave)
 	| { type: 'nao-story:query-sql'; requestId: string; queryId: string }
 	| { type: 'nao-story:chart-plugin'; requestId: string; chartType: string }
+	| { type: 'nao-story:map-boundary'; requestId: string; key: string }
+	| { type: 'nao-story:image'; requestId: string; src: string }
 	| ({ type: 'nao-story:set-state' } & StoryStateChange)
 	| { type: 'nao-story:ask-block'; block: StoryBlockReference }
 	| ({ type: 'nao-story:ask' } & StoryElementAsk)
-	| ({ type: 'nao-story:keydown' } & KeydownSnapshot);
+	| ({ type: 'nao-story:keydown' } & KeydownSnapshot)
+	| { type: 'nao-story:open-url'; url: string };
 
 export interface StoryElementAsk {
 	block: StoryBlockReference;
@@ -284,6 +349,12 @@ export type StoryHostMessage =
 	| { type: 'nao-story:model-error'; requestId: string; message: string }
 	| { type: 'nao-story:chart-plugin-result'; requestId: string; source: string }
 	| { type: 'nao-story:chart-plugin-error'; requestId: string; message: string }
+	| { type: 'nao-story:chart-settings-saved'; requestId: string }
+	| { type: 'nao-story:chart-settings-error'; requestId: string; message: string }
+	| { type: 'nao-story:map-boundary-result'; requestId: string; boundary: StoryMapBoundary }
+	| { type: 'nao-story:map-boundary-error'; requestId: string; message: string }
+	| { type: 'nao-story:image-result'; requestId: string; dataUri: string }
+	| { type: 'nao-story:image-error'; requestId: string; message: string }
 	| { type: 'nao-story:narratives-result'; requestId: string; narratives: StoryNarratives }
 	| { type: 'nao-story:editing'; enabled: boolean }
 	| { type: 'nao-story:inspector'; enabled: boolean; selectsElements: boolean }
@@ -325,14 +396,31 @@ export const isStoryFrameMessage = (value: unknown): value is StoryFrameMessage 
 			'nao-story:export-table',
 			'nao-story:edit-block',
 			'nao-story:edit-table-format',
+			'nao-story:save-chart-settings',
 			'nao-story:query-sql',
 			'nao-story:chart-plugin',
+			'nao-story:map-boundary',
+			'nao-story:image',
 			'nao-story:set-state',
 			'nao-story:ask-block',
 			'nao-story:ask',
 			'nao-story:keydown',
+			'nao-story:open-url',
 		].includes(value.type)
 	);
+};
+
+/** The only links a story may have the host open in a new tab: web pages, never `javascript:`, `data:` or the like. */
+export const isStoryLinkUrl = (value: unknown): value is string => {
+	if (typeof value !== 'string') {
+		return false;
+	}
+	try {
+		const { protocol } = new URL(value);
+		return protocol === 'https:' || protocol === 'http:';
+	} catch {
+		return false;
+	}
 };
 
 export const isStoryHostMessage = (value: unknown): value is StoryHostMessage => {
@@ -349,6 +437,12 @@ export const isStoryHostMessage = (value: unknown): value is StoryHostMessage =>
 			'nao-story:model-error',
 			'nao-story:chart-plugin-result',
 			'nao-story:chart-plugin-error',
+			'nao-story:chart-settings-saved',
+			'nao-story:chart-settings-error',
+			'nao-story:map-boundary-result',
+			'nao-story:map-boundary-error',
+			'nao-story:image-result',
+			'nao-story:image-error',
 			'nao-story:narratives-result',
 			'nao-story:editing',
 			'nao-story:inspector',

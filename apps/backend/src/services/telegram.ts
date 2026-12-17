@@ -59,7 +59,8 @@ class TelegramService {
 			this._projectId !== config.projectId ||
 			this._redirectUrl !== config.redirectUrl ||
 			this._modelSelection?.provider !== config.modelSelection?.provider ||
-			this._modelSelection?.modelId !== config.modelSelection?.modelId
+			this._modelSelection?.modelId !== config.modelSelection?.modelId ||
+			this._modelSelection?.llmConfigId !== config.modelSelection?.llmConfigId
 		);
 	}
 
@@ -158,7 +159,7 @@ class TelegramService {
 			ctx.convMessage = await ctx.thread.post(`✨ ${await getAppName()} is answering...`);
 			await this._saveOrUpdateUserMessage(ctx);
 
-			const [chat] = await chatQueries.getChat(ctx.chatId);
+			const [chat] = await chatQueries.getChat(ctx.chatId, { queryResultPreviews: true });
 			if (!chat) {
 				throw new Error('Chat not found after saving message');
 			}

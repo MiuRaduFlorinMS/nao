@@ -2,11 +2,14 @@ import type {
 	SharedItemLabel,
 	SharedNotificationPayload,
 	ShareRole,
+	StoryHealthNotificationPayload,
 	StoryRefreshNotificationPayload,
 	StorySubscriptionNotificationPayload,
+	StoryTransferNotificationPayload,
 	Visibility,
 } from '@nao/shared/types';
 
+import type { DBTestRun, DBTestRunResult } from '../db/abstractSchema';
 import { env } from '../env';
 import * as projectQueries from '../queries/project.queries';
 import * as sharedChatQueries from '../queries/shared-chat.queries';
@@ -14,7 +17,7 @@ import * as sharedStoryQueries from '../queries/shared-story.queries';
 import * as userQueries from '../queries/user.queries';
 import type { ChannelDeliveryAttempt, NotificationRecipient, NotifyInput } from '../types/notification';
 import { buildSharedItemEmail } from '../utils/email-builders';
-import { logger } from '../utils/logger';
+import { describeError, logger } from '../utils/logger';
 import { storyPath } from '../utils/story-links';
 import { notificationChannels } from './notification-channels';
 import { resolveDeliverySubscriberIds } from './story-recipients';
@@ -121,6 +124,39 @@ export async function notifyStorySubscriptionAdded(params: {
 	});
 }
 
+export async function notifyStoryTransfer(params: {
+	projectId: string;
+	recipientId: string;
+	senderName: string;
+	stories: Array<{ id: string; title: string }>;
+	previousOwnerId?: string;
+}): Promise<void> {
+	const [story] = params.stories;
+	const isSingleStory = params.stories.length === 1;
+	const payload: StoryTransferNotificationPayload = {
+		kind: 'story_transfer',
+		senderName: params.senderName,
+		storyCount: params.stories.length,
+		storyId: isSingleStory ? story.id : null,
+		storyTitle: isSingleStory ? story.title : null,
+		previousOwnerName: params.previousOwnerId ? ((await resolveOwnerName(params.previousOwnerId)) ?? null) : null,
+	};
+
+	await notify({
+		userId: params.recipientId,
+		projectId: params.projectId,
+		category: 'shared',
+		title: isSingleStory ? story.title : `${params.stories.length} stories`,
+		body: isSingleStory
+			? `${params.senderName} made you the owner of this story.`
+			: `${params.senderName} made you the owner of ${params.stories.length} stories.`,
+		linkUrl: isSingleStory ? storyPath(story.id) : '/stories',
+		ctaLabel: isSingleStory ? 'Open story' : 'Open stories',
+		payload,
+		channels: ['in_app', 'email'],
+	});
+}
+
 export async function notifyStoryRefreshFailed(params: {
 	projectId: string;
 	ownerId: string;
@@ -151,6 +187,237 @@ export async function notifyStoryRefreshFailed(params: {
 	});
 }
 
+/** Tells the owner what an automatic fix found and did, and whether the story refreshes again. */
+export async function notifyStoryAutoFix(params: {
+	projectId: string;
+	ownerId: string;
+	storyId: string;
+	storyTitle: string;
+	errorMessage: string;
+	trigger: 'manual' | 'schedule';
+	outcome: 'fixed' | 'still_failing' | 'not_fixed';
+	summary: string;
+}): Promise<void> {
+	const payload: StoryRefreshNotificationPayload = {
+		kind: 'story_refresh',
+		storyId: params.storyId,
+		status: params.outcome === 'fixed' ? 'refreshed' : 'failed',
+		trigger: params.trigger,
+	};
+	const titles: Record<typeof params.outcome, string> = {
+		fixed: `nao fixed ${params.storyTitle}`,
+		still_failing: `nao changed ${params.storyTitle}, but its refresh still fails`,
+		not_fixed: `nao could not fix ${params.storyTitle}`,
+	};
+	await notify({
+		userId: params.ownerId,
+		projectId: params.projectId,
+		category: 'story_refresh',
+		title: titles[params.outcome],
+		body: `The ${params.trigger === 'manual' ? 'manual' : 'scheduled'} refresh failed: ${params.errorMessage}\n\n${params.summary}`,
+		linkUrl: storyPath(params.storyId),
+		ctaLabel: 'Open story',
+		payload,
+		channels: ['in_app', 'email'],
+	});
+}
+
+/** Tells the story owner, once a day at most, that the story's model calls went over its daily cost limit. */
+export async function notifyStoryCostOverLimit(params: {
+	projectId: string;
+	ownerId: string;
+	storyId: string;
+	storyTitle: string;
+	costUsd: number;
+	limitUsd: number;
+	refreshes: number;
+	day: string;
+}): Promise<void> {
+	const payload: StoryHealthNotificationPayload = {
+		kind: 'story_health',
+		storyId: params.storyId,
+		reason: 'cost',
+		day: params.day,
+	};
+	const when = params.day === new Date().toISOString().slice(0, 10) ? 'today' : `on ${params.day}`;
+	await notify({
+		userId: params.ownerId,
+		projectId: params.projectId,
+		category: 'story_health',
+		title: `${params.storyTitle} cost ${formatUsd(params.costUsd)} ${when}`,
+		body: `Above its ${formatUsd(params.limitUsd)} daily limit after ${params.refreshes} refresh${params.refreshes === 1 ? '' : 'es'}. Rewriting the live text on every refresh costs the most: a sparser schedule or static text lowers it.`,
+		linkUrl: storyPath(params.storyId),
+		ctaLabel: 'Open story',
+		payload,
+	});
+}
+
+export async function notifyStoryDeliveryFailed(params: {
+	projectId: string;
+	ownerId: string;
+	storyId: string;
+	storyTitle: string;
+	errorMessage: string;
+}): Promise<void> {
+	const payload: StoryHealthNotificationPayload = {
+		kind: 'story_health',
+		storyId: params.storyId,
+		reason: 'delivery',
+	};
+	await notify({
+		userId: params.ownerId,
+		projectId: params.projectId,
+		category: 'story_health',
+		title: `Delivery failed: ${params.storyTitle}`,
+		body: params.errorMessage,
+		linkUrl: storyPath(params.storyId),
+		ctaLabel: 'Open story',
+		payload,
+	});
+}
+
+function formatUsd(value: number): string {
+	return `$${value.toFixed(2)}`;
+}
+
+type ScheduledTestRun = Pick<
+	DBTestRun,
+	'id' | 'projectId' | 'triggeredByUserId' | 'status' | 'errorMessage' | 'passedAttempts' | 'totalAttempts'
+>;
+
+type ScheduledTestResult = Pick<
+	DBTestRunResult,
+	'testPath' | 'testName' | 'llmProvider' | 'llmModelId' | 'reasoningEffort' | 'passed' | 'message' | 'errorMessage'
+>;
+
+const MAX_LISTED_FAILED_TESTS = 5;
+const MAX_FAILURE_REASON_LENGTH = 150;
+const SCHEDULED_TEST_TABLE_HEADERS = ['Test', 'Model', 'Result', 'Why'];
+
+/** Tells who scheduled the tests that a scheduled run broke or did not pass, as nobody watches these runs. */
+export async function notifyScheduledTestsFailed(run: ScheduledTestRun, results: ScheduledTestResult[]): Promise<void> {
+	const failure = describeScheduledRunFailure(run, results);
+	if (!run.triggeredByUserId || !failure) {
+		return;
+	}
+	await notify({
+		userId: run.triggeredByUserId,
+		projectId: run.projectId,
+		category: 'test_run',
+		...failure,
+		linkUrl: `/context-hub?testRun=${run.id}`,
+		ctaLabel: 'Open the run',
+	});
+}
+
+/** A run that broke is told apart from one whose tests failed, tabled with why. Null for a run with nothing to report. */
+function describeScheduledRunFailure(
+	run: ScheduledTestRun,
+	results: ScheduledTestResult[],
+): Pick<NotifyInput, 'title' | 'body' | 'table'> | null {
+	if (run.status === 'failed') {
+		return {
+			title: 'Scheduled tests could not run',
+			body: run.errorMessage ?? 'The run stopped before it finished.',
+		};
+	}
+	const outcomes = groupResultsByTestAndModel(results);
+	const failedOutcomes = outcomes.filter((outcome) => outcome.failures.length > 0);
+	const failedTestLabels = [...new Set(failedOutcomes.map((outcome) => outcome.testLabel))];
+	if (run.status !== 'completed' || failedTestLabels.length === 0) {
+		return null;
+	}
+	const testCount = new Set(outcomes.map((outcome) => outcome.testLabel)).size;
+	return {
+		title: `Scheduled tests: ${failedTestLabels.length} of ${testCount} failed`,
+		body: `Failed: ${listTestLabels(failedTestLabels)}`,
+		table: {
+			headers: SCHEDULED_TEST_TABLE_HEADERS,
+			rows: [...failedOutcomes, ...outcomes.filter((outcome) => outcome.failures.length === 0)].map(toTableRow),
+		},
+	};
+}
+
+type TestOutcome = { testLabel: string; model: string; attemptCount: number; failures: ScheduledTestResult[] };
+
+/** One outcome per test file and model setting, as tests of different folders can share a name. */
+function groupResultsByTestAndModel(results: ScheduledTestResult[]): TestOutcome[] {
+	const testLabels = labelTests(results);
+	const outcomes = new Map<string, TestOutcome>();
+	for (const result of results) {
+		const model = describeModelSetting(result);
+		const key = [result.testPath, result.llmProvider, model].join('\u0000');
+		const outcome = outcomes.get(key) ?? {
+			testLabel: testLabels.get(result.testPath) ?? result.testName,
+			model,
+			attemptCount: 0,
+			failures: [],
+		};
+		outcome.attemptCount++;
+		if (!result.passed) {
+			outcome.failures.push(result);
+		}
+		outcomes.set(key, outcome);
+	}
+	return [...outcomes.values()];
+}
+
+/** A test is shown by its name, or by its path when another test file has the same name. */
+function labelTests(results: ScheduledTestResult[]): Map<string, string> {
+	const pathsByName = new Map<string, Set<string>>();
+	for (const { testName, testPath } of results) {
+		pathsByName.set(testName, (pathsByName.get(testName) ?? new Set()).add(testPath));
+	}
+	return new Map(
+		results.map(({ testName, testPath }) => [
+			testPath,
+			(pathsByName.get(testName)?.size ?? 0) > 1 ? testPath : testName,
+		]),
+	);
+}
+
+function describeModelSetting(result: ScheduledTestResult): string {
+	return result.reasoningEffort ? `${result.llmModelId} (${result.reasoningEffort})` : result.llmModelId;
+}
+
+function listTestLabels(testLabels: string[]): string {
+	const listed = testLabels.slice(0, MAX_LISTED_FAILED_TESTS).join(', ');
+	const unlistedCount = testLabels.length - MAX_LISTED_FAILED_TESTS;
+	return unlistedCount > 0 ? `${listed} and ${unlistedCount} more` : listed;
+}
+
+function toTableRow(outcome: TestOutcome): string[] {
+	const passedCount = outcome.attemptCount - outcome.failures.length;
+	const verdict = outcome.failures.length > 0 ? '❌ Failed' : '✅ Passed';
+	const share = outcome.attemptCount > 1 ? ` (${passedCount}/${outcome.attemptCount})` : '';
+	const reason = outcome.failures.length > 0 ? describeFailureReason(outcome.failures[0]) : '';
+	return [outcome.testLabel, outcome.model, `${verdict}${share}`, reason];
+}
+
+function describeFailureReason(result: ScheduledTestResult): string {
+	const reason = result.errorMessage
+		? `Error: ${result.errorMessage}`
+		: (result.message ?? 'No verdict').split('; ').map(explainVerdict).join('; ');
+	const singleLineReason = reason.replace(/\s+/g, ' ').trim();
+	return singleLineReason.length > MAX_FAILURE_REASON_LENGTH
+		? `${singleLineReason.slice(0, MAX_FAILURE_REASON_LENGTH - 1)}…`
+		: singleLineReason;
+}
+
+function explainVerdict(verdict: string): string {
+	const rowCount = verdict.match(/^row count: (\d+) vs (\d+)$/);
+	if (rowCount) {
+		return `${rowCount[1]} rows instead of ${rowCount[2]}`;
+	}
+	if (verdict === 'values differ') {
+		return 'Other values than the reference SQL';
+	}
+	if (verdict === 'actual is empty') {
+		return 'No data returned';
+	}
+	return verdict.replace(/^missing columns: /, 'Missing the columns ');
+}
+
 export class NotificationChannelDeliveryError extends Error {
 	readonly succeeded: ChannelDeliveryAttempt[];
 	readonly failed: ChannelDeliveryAttempt[];
@@ -171,9 +438,9 @@ export async function notifyUsers(
 	userIds: string[],
 	input: Omit<NotifyInput, 'userId'>,
 	options: DeliveryOptions = {},
-): Promise<void> {
+): Promise<RecipientDeliveryReport> {
 	if (userIds.length === 0) {
-		return;
+		return { succeeded: [], failed: [] };
 	}
 	const recipients = await userQueries.getUsersByIds(userIds);
 	const succeeded: ChannelDeliveryAttempt[] = [];
@@ -190,6 +457,7 @@ export async function notifyUsers(
 	if (options.throwOnChannelError && failed.length > 0) {
 		throw new NotificationChannelDeliveryError(succeeded, failed);
 	}
+	return { succeeded, failed };
 }
 
 export async function notifySharedItem(params: {
@@ -346,6 +614,7 @@ async function deliverToRecipient(
 					projectId: input.projectId,
 					emailAttachments: input.emailAttachments,
 					emailBodyHtml: input.emailBodyHtml,
+					table: input.table,
 					emailOverride: input.emailOverride,
 				},
 				{ propagateErrors: options.throwOnChannelError },
@@ -361,7 +630,7 @@ async function deliverToRecipient(
 			succeeded.push(attempt);
 			return;
 		}
-		failed.push(attempt);
+		failed.push({ ...attempt, error: describeError(result.reason) });
 		logger.error(
 			`Failed to deliver ${input.category} notification via ${targets[index].id}: ${String(result.reason)}`,
 			{

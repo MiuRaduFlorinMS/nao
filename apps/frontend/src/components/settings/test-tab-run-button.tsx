@@ -1,15 +1,15 @@
 import { Play } from 'lucide-react';
 import type { ReactNode } from 'react';
 
-import type { DraftContext, TestRunSummary } from '@/components/settings/test-run-types';
+import type { DraftContext, RunQueue } from '@/components/settings/test-run-types';
 import type { TestRunSettings } from '@/hooks/use-test-run-settings';
 import { Spinner } from '@/components/ui/spinner';
 import { SimpleTooltip } from '@/components/ui/tooltip';
-import { useTestFileRun } from '@/hooks/use-test-run-start';
+import { describeQueueWait, useTestFileRun } from '@/hooks/use-test-run-start';
 import { cn } from '@/lib/utils';
 
 /**
- * The icon of a test tab, which turns into a play button on hover to run the test the way the compare button would:
+ * The icon of a test tab, filling the tab's icon slot, which turns into a play button on hover to run the test the way the compare button would:
  * as it is in the editor when its tab is shown, else as it is saved.
  */
 export function TestTabRunButton({
@@ -19,7 +19,7 @@ export function TestTabRunButton({
 	isTestFileInvalid,
 	settings,
 	draft,
-	activeRun,
+	runQueue,
 	onStart,
 	onRunStarted,
 }: {
@@ -31,17 +31,17 @@ export function TestTabRunButton({
 	isTestFileInvalid: boolean;
 	settings: TestRunSettings;
 	draft: DraftContext | null;
-	activeRun: TestRunSummary | undefined;
+	runQueue: RunQueue;
 	onStart: () => void;
 	onRunStarted: (run: { id: string }) => void;
 }) {
-	const { label, disabledReason, error, isStarting, run } = useTestFileRun({
+	const { label, runsAhead, disabledReason, error, isStarting, run } = useTestFileRun({
 		testPath,
 		testFile,
 		isTestFileInvalid,
 		settings,
 		draft,
-		activeRun,
+		runQueue,
 		onRunStarted,
 	});
 
@@ -54,9 +54,14 @@ export function TestTabRunButton({
 	};
 
 	return (
-		<span className='relative mr-1.5 ml-3 flex size-4 shrink-0 items-center justify-center'>
+		<span className='flex size-full items-center justify-center'>
 			<span className={cn('flex', isStarting ? 'opacity-0' : 'group-hover:opacity-0')}>{icon}</span>
-			<SimpleTooltip content={error ?? disabledReason ?? label} side='top'>
+			<SimpleTooltip
+				content={
+					error ?? disabledReason ?? (runsAhead > 0 ? `${label}. ${describeQueueWait(runsAhead)}` : label)
+				}
+				side='top'
+			>
 				<button
 					type='button'
 					aria-label={label}

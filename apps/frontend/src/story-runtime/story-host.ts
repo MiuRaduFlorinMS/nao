@@ -3,16 +3,21 @@ import {
 	isStoryConnectMessage,
 	isStoryHostMessage,
 	STORY_HTML_API_GLOBAL,
+	STORY_PENDING_CHARTS_ATTRIBUTE,
 	STORY_PRINT_FLAG,
 } from '@nao/shared/story-app';
 import { STORY_THEME_STYLE_ID, storyThemeStyles } from '@nao/shared/story-document';
-import { hasStoryQueryInputs, storyQueryRequestKey, storySqlRequestKey } from '@nao/shared/story-query-inputs';
+import { hasStoryQueryInputs, storySqlRequestKey } from '@nao/shared/story-query-inputs';
+import { isInlineStoryImage } from '@nao/shared/story-image';
+import { randomUUID } from '@nao/shared/utils';
 import { Component, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import { resolveBlockColors } from './story-colors';
+import { readExportedQueryData, readExportedRequest } from './story-export-query';
 import { highlightStoryElement } from './story-highlight';
 import { configureStoryInspector } from './story-inspector';
+import { routeLinkClicks } from './story-links';
 import { initStoryState, readStoryState, writeStoryState } from './story-state';
 import type { StoryModel, StoryModelRequest, StoryModelResult } from '@nao/shared/story-models';
 import type { ErrorInfo, ReactNode } from 'react';
@@ -22,6 +27,7 @@ import type { StoryBlockReference } from '@nao/shared/types';
 import type {
 	StoryAppKind,
 	StoryBlockEditRequest,
+	StoryChartSettingsSave,
 	StoryElementAsk,
 	StoryTableFormatEditRequest,
 	StoryExportData,
@@ -29,6 +35,7 @@ import type {
 	StoryHostMessage,
 	StoryHtmlApi,
 	StoryHtmlStateApi,
+	StoryMapBoundary,
 	StoryNarratives,
 	StoryQueryRequestOptions,
 	StoryQueryResult,
@@ -53,14 +60,14 @@ interface PendingRequest<T> {
 
 const HOST_REPLY_TIMEOUT_MS = 120_000;
 const OFFLINE_MODEL_MESSAGE = 'This copy of the story cannot call models: open it in nao to ask them.';
-const OFFLINE_QUERY_MESSAGE =
-	'This copy of the story only holds the rows it was saved with: open it in nao to filter or query them.';
-
 const pendingQueries = new Map<string, PendingRequest<StoryQueryResult>>();
 const pendingQuerySql = new Map<string, PendingRequest<string>>();
 const pendingChartPlugins = new Map<string, PendingRequest<string>>();
+const pendingChartSettingsSaves = new Map<string, PendingRequest<void>>();
+const pendingMapBoundaries = new Map<string, PendingRequest<StoryMapBoundary>>();
 const pendingModels = new Map<string, PendingRequest<StoryModel[]>>();
 const pendingModelCalls = new Map<string, PendingRequest<StoryModelResult>>();
+const pendingImages = new Map<string, PendingRequest<string>>();
 const pendingNarratives = new Map<string, PendingRequest<StoryNarratives>>();
 const editingListeners = new Set<() => void>();
 const themeListeners = new Set<() => void>();
@@ -71,6 +78,7 @@ let frameChannel: string | undefined;
 let hostPort: MessagePort | null = null;
 let hostShortcuts: Shortcut[] = [];
 let stopPendingHighlight: () => void = () => {};
+let drawingCharts = 0;
 
 export async function bootStory({
 	kind = 'react',
@@ -85,6 +93,9 @@ export async function bootStory({
 	exportData = embeddedData ?? null;
 	bootStoryState(state);
 	installGlobalErrorReporting();
+	if (!exportData) {
+		routeLinkClicks((url) => send({ type: 'nao-story:open-url', url }));
+	}
 
 	try {
 		if (kind === 'html') {
@@ -125,6 +136,8 @@ function exposeHtmlApi(): void {
 		model: requestModel,
 		querySql: requestQuerySql,
 		narratives: requestNarratives,
+		mapBoundary: requestMapBoundary,
+		image: requestImage,
 		theme: getStoryTheme,
 		onTheme: (listener) =>
 			subscribeToTheme(() => {
@@ -146,9 +159,7 @@ export function requestQueryData(
 ): Promise<StoryQueryResult> {
 	const inputs = { filters, params };
 	if (exportData) {
-		return hasStoryQueryInputs(inputs)
-			? readExportedRequest(exportData, storyQueryRequestKey(queryId, inputs))
-			: readExportedQuery(exportData, queryId);
+		return readExportedQueryData(exportData, queryId, inputs);
 	}
 	return awaitReply(pendingQueries, (requestId) => ({
 		type: 'nao-story:query',
@@ -288,6 +299,45 @@ export function requestChartPlugin(chartType: string): Promise<string> {
 	return awaitReply(pendingChartPlugins, (requestId) => ({ type: 'nao-story:chart-plugin', requestId, chartType }));
 }
 
+export async function requestChartSettingsSave({ block, settings }: StoryChartSettingsSave): Promise<void> {
+	return awaitReply(pendingChartSettingsSaves, (requestId) => ({
+		type: 'nao-story:save-chart-settings',
+		requestId,
+		block: toJsonSafe(block),
+		settings: toJsonSafe(settings ?? null),
+	}));
+}
+
+/** Counts a chart plugin as drawing until the returned function is called, so the PDF waits for it. */
+export function beginChartDrawing(): () => void {
+	let finished = false;
+	updateDrawingCharts(1);
+	return () => {
+		if (!finished) {
+			finished = true;
+			updateDrawingCharts(-1);
+		}
+	};
+}
+
+export function requestMapBoundary(key: string): Promise<StoryMapBoundary> {
+	if (exportData) {
+		return readExportedMapBoundary(exportData, key);
+	}
+	return awaitReply(pendingMapBoundaries, (requestId) => ({ type: 'nao-story:map-boundary', requestId, key }));
+}
+
+/** The frame cannot reach any image host, so the host reads the image and answers with a `data:` URL. */
+export function requestImage(src: string): Promise<string> {
+	if (isInlineStoryImage(src)) {
+		return Promise.resolve(src);
+	}
+	if (exportData) {
+		return readExportedImage(exportData, src);
+	}
+	return awaitReply(pendingImages, (requestId) => ({ type: 'nao-story:image', requestId, src }));
+}
+
 window.addEventListener('message', (event: MessageEvent<unknown>) => {
 	const isConnect =
 		event.source === window.parent &&
@@ -371,6 +421,26 @@ function handleHostMessage(message: unknown): void {
 		settleChartPlugin(message);
 		return;
 	}
+	if (message.type === 'nao-story:map-boundary-result' || message.type === 'nao-story:map-boundary-error') {
+		settleMapBoundary(message);
+		return;
+	}
+	if (message.type === 'nao-story:image-result') {
+		resolvePending(pendingImages, message.requestId, message.dataUri);
+		return;
+	}
+	if (message.type === 'nao-story:image-error') {
+		rejectPending(pendingImages, message.requestId, message.message);
+		return;
+	}
+	if (message.type === 'nao-story:chart-settings-saved') {
+		resolvePending(pendingChartSettingsSaves, message.requestId, undefined);
+		return;
+	}
+	if (message.type === 'nao-story:chart-settings-error') {
+		rejectPending(pendingChartSettingsSaves, message.requestId, message.message);
+		return;
+	}
 	const pending = pendingQueries.get(message.requestId);
 	if (!pending) {
 		return;
@@ -430,6 +500,27 @@ function settleChartPlugin(
 	}
 }
 
+function settleMapBoundary(
+	message: Extract<StoryHostMessage, { type: 'nao-story:map-boundary-result' | 'nao-story:map-boundary-error' }>,
+): void {
+	const pending = pendingMapBoundaries.get(message.requestId);
+	pendingMapBoundaries.delete(message.requestId);
+	if (message.type === 'nao-story:map-boundary-result') {
+		pending?.resolve(message.boundary);
+	} else {
+		pending?.reject(new Error(message.message));
+	}
+}
+
+function updateDrawingCharts(change: number): void {
+	drawingCharts += change;
+	if (drawingCharts > 0) {
+		document.documentElement.setAttribute(STORY_PENDING_CHARTS_ATTRIBUTE, String(drawingCharts));
+	} else {
+		document.documentElement.removeAttribute(STORY_PENDING_CHARTS_ATTRIBUTE);
+	}
+}
+
 function resolvePending<T>(pending: Map<string, PendingRequest<T>>, requestId: string, answer: T): void {
 	pending.get(requestId)?.resolve(answer);
 	pending.delete(requestId);
@@ -445,7 +536,7 @@ function awaitReply<T>(
 	pending: Map<string, PendingRequest<T>>,
 	buildMessage: (requestId: string) => StoryFrameMessage,
 ): Promise<T> {
-	const requestId = crypto.randomUUID();
+	const requestId = randomUUID();
 	return new Promise<T>((resolve, reject) => {
 		const timeout = window.setTimeout(() => {
 			pending.delete(requestId);
@@ -490,21 +581,27 @@ function send(message: StoryFrameMessage): void {
 	}
 }
 
-function readExportedQuery(data: StoryExportData, queryId: string): Promise<StoryQueryResult> {
-	const result = data.queries[queryId];
-	return result ? Promise.resolve(result) : Promise.reject(new Error(`Query ${queryId} is not part of this export.`));
-}
-
-function readExportedRequest(data: StoryExportData, requestKey: string): Promise<StoryQueryResult> {
-	const result = data.requests?.[requestKey];
-	return result ? Promise.resolve(result) : Promise.reject(new Error(OFFLINE_QUERY_MESSAGE));
-}
-
 function readExportedChartPlugin(data: StoryExportData, chartType: string): Promise<string> {
 	const source = data.chartPlugins?.[chartType];
 	return source !== undefined
 		? Promise.resolve(source)
 		: Promise.reject(new Error(`Custom chart "${chartType}" is not available.`));
+}
+
+function readExportedMapBoundary(data: StoryExportData, key: string): Promise<StoryMapBoundary> {
+	const boundary = data.mapBoundaries?.[key];
+	return boundary
+		? Promise.resolve(boundary)
+		: Promise.reject(
+				new Error(`Map boundary "${key}" is not part of this download. It may be too large to include.`),
+			);
+}
+
+function readExportedImage(data: StoryExportData, src: string): Promise<string> {
+	const dataUri = data.images?.[src];
+	return dataUri !== undefined
+		? Promise.resolve(dataUri)
+		: Promise.reject(new Error('This image is not part of this export.'));
 }
 
 function toJsonSafe<T>(value: T): T {
@@ -533,18 +630,60 @@ async function importStoryModule(source: string): Promise<{ default?: unknown }>
  * React hands event-handler errors to `window.reportError`; the sandboxed frame's opaque origin would mute them
  * to "Script error." on the way to the `error` event, so they are reported before that happens.
  */
-function installGlobalErrorReporting(): void {
+export function installGlobalErrorReporting(): () => void {
+	const originalConsoleError = console.error;
+	const originalReportError = window.reportError;
+	const handleError = (event: ErrorEvent) => reportError(event.error ?? event.message);
+	const handleUnhandledRejection = (event: PromiseRejectionEvent) => reportError(event.reason);
+	console.error = (...values: unknown[]) => {
+		originalConsoleError.call(console, ...values);
+		if (!isReactCaughtError(values)) {
+			reportError(formatConsoleError(values), 'console');
+		}
+	};
 	window.reportError = (error: unknown) => {
-		console.error(error);
+		originalConsoleError.call(console, error);
 		reportError(error);
 	};
-	window.addEventListener('error', (event) => reportError(event.error ?? event.message));
-	window.addEventListener('unhandledrejection', (event) => reportError(event.reason));
+	window.addEventListener('error', handleError);
+	window.addEventListener('unhandledrejection', handleUnhandledRejection);
+	return () => {
+		console.error = originalConsoleError;
+		window.reportError = originalReportError;
+		window.removeEventListener('error', handleError);
+		window.removeEventListener('unhandledrejection', handleUnhandledRejection);
+	};
 }
 
-function reportError(error: unknown): void {
+function isReactCaughtError(values: unknown[]): boolean {
+	return (
+		typeof values[0] === 'string' &&
+		values[0].includes('%o') &&
+		values.some((value) => typeof value === 'string' && value.includes('The above error occurred in the <'))
+	);
+}
+
+function formatConsoleError(values: unknown[]): Error {
+	if (values.length === 1 && values[0] instanceof Error) {
+		return values[0];
+	}
+	return new Error(values.map(formatConsoleValue).join(' '));
+}
+
+function formatConsoleValue(value: unknown): string {
+	if (typeof value === 'string' || value instanceof Error) {
+		return String(value);
+	}
+	try {
+		return JSON.stringify(value, (_key, nested: unknown) => (nested instanceof Error ? String(nested) : nested));
+	} catch {
+		return String(value);
+	}
+}
+
+function reportError(error: unknown, source: 'runtime' | 'console' = 'runtime'): void {
 	const normalized = error instanceof Error ? error : new Error(String(error));
-	send({ type: 'nao-story:error', message: normalized.message, stack: normalized.stack });
+	send({ type: 'nao-story:error', message: normalized.message, stack: normalized.stack, source });
 }
 
 function showCrash(error: unknown): void {

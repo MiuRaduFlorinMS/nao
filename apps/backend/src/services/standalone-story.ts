@@ -4,6 +4,7 @@ import * as chatQueries from '../queries/chat.queries';
 import * as storyQueries from '../queries/story.queries';
 import * as storyFileQueries from '../queries/story-file.queries';
 import { buildQueryDataMessages, pinStoryMessageToChat } from '../utils/chat-message-story';
+import { loadStorySqlQueries, withoutAdminQueries } from './story-sql-queries';
 
 export interface StandaloneStory {
 	id: string;
@@ -19,8 +20,9 @@ interface StoryOwner {
 }
 
 /**
- * Gives a story created outside any chat a chat of its own, seeded with its cached query data, so it can be
- * edited there like any other story. When two callers race, both get the chat of the one that claimed it first.
+ * Gives a story created outside any chat a chat of its own, seeded with its cached query data and the SQL saved
+ * with it, so it can be edited, filtered and refreshed there like any other story. When two callers race, both get
+ * the chat of the one that claimed it first.
  */
 export async function attachChatToStandaloneStory(
 	story: StandaloneStory,
@@ -28,7 +30,10 @@ export async function attachChatToStandaloneStory(
 ): Promise<{ chatId: string }> {
 	const cache = await storyQueries.getStoryDataCacheByStoryId(story.id);
 	const seedMessages = cache?.queryData
-		? buildQueryDataMessages(cache.queryData as Record<string, { data: unknown[]; columns: string[] }>, {})
+		? buildQueryDataMessages(
+				cache.queryData as Record<string, { data: unknown[]; columns: string[] }>,
+				await loadSeedableQueries(story.id, Object.keys(cache.queryData)),
+			)
 		: [];
 
 	const chat = await chatQueries.createForkedChat(
@@ -44,6 +49,7 @@ export async function attachChatToStandaloneStory(
 	const latestVersion = await storyQueries.getLatestVersionByStoryId(story.id);
 	await pinStoryMessageToChat({
 		chatId: chat.id,
+		storyId: story.id,
 		slug: story.slug,
 		title: story.title,
 		code: story.format === 'custom' ? '' : story.code,
@@ -65,4 +71,9 @@ async function getClaimedChatId(storyId: string): Promise<string> {
 async function listVersionFilePaths(versionId: string | undefined): Promise<string[]> {
 	const files = versionId ? await storyFileQueries.listVersionFiles(versionId) : [];
 	return files.map((file) => file.path);
+}
+
+/** A chat only marks a query as reading the app database when an admin ran it there, so such queries stay out of it. */
+async function loadSeedableQueries(storyId: string, queryIds: string[]) {
+	return withoutAdminQueries(await loadStorySqlQueries({ id: storyId, chatId: null }, queryIds));
 }

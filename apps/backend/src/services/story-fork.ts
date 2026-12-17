@@ -15,6 +15,7 @@ import {
 } from '../utils/chat-message-story';
 import { extractCustomStoryQueryIds } from '../utils/story-query-data';
 import { publishCustomStoryDraft } from './custom-story-authoring';
+import { copyStoryQueries, loadStorySqlQueries, type StoryQueryOrigin, withoutAdminQueries } from './story-sql-queries';
 
 export interface ForkableStory {
 	storyId: string;
@@ -37,7 +38,7 @@ export async function forkStoryIntoChat(story: ForkableStory, owner: ForkOwner):
 	const queryIds = story.format === 'custom' ? extractCustomStoryQueryIds(files) : extractQueryIds(story.code);
 	const [queryData, queries] = await Promise.all([
 		loadQueryData(story, queryIds),
-		loadStoryQuerySources(story.chatId, queryIds),
+		loadStoryQuerySources({ id: story.storyId, chatId: story.chatId }, queryIds),
 	]);
 
 	const chat = await chatQueries.createForkedChat(
@@ -51,7 +52,8 @@ export async function forkStoryIntoChat(story: ForkableStory, owner: ForkOwner):
 	);
 
 	try {
-		await copyStory(story, files, chat.id, owner);
+		const copyId = await copyStory(story, files, chat.id, owner);
+		await copyStoryQueries({ id: story.storyId, chatId: story.chatId }, copyId, queryIds);
 	} catch (error) {
 		await chatQueries.deleteChat(chat.id);
 		throw error;
@@ -59,7 +61,7 @@ export async function forkStoryIntoChat(story: ForkableStory, owner: ForkOwner):
 	return { chatId: chat.id };
 }
 
-function copyStory(story: ForkableStory, files: StoryFileInput[], chatId: string, owner: ForkOwner): Promise<void> {
+function copyStory(story: ForkableStory, files: StoryFileInput[], chatId: string, owner: ForkOwner): Promise<string> {
 	return story.format === 'custom'
 		? copyCustomStory(story, files, chatId, owner)
 		: copyClassicStory(story, chatId, owner);
@@ -82,15 +84,12 @@ async function loadQueryData(story: ForkableStory, queryIds: Set<string>): Promi
 	return Object.keys(queryData).length > 0 ? queryData : null;
 }
 
+/** The SQL saved with the story or run in its chat, so a fork of a standalone story keeps queries it can rerun. */
 export async function loadStoryQuerySources(
-	storyChatId: string | null,
+	story: StoryQueryOrigin,
 	queryIds: Set<string>,
 ): Promise<Record<string, StoryQuerySource>> {
-	if (!storyChatId || queryIds.size === 0) {
-		return {};
-	}
-	const queries = await executeSqlQueries.getLatestSqlQueriesByIds(storyChatId, queryIds);
-	return Object.fromEntries(Object.entries(queries).filter(([, query]) => !query.adminMode));
+	return withoutAdminQueries(await loadStorySqlQueries(story, queryIds));
 }
 
 async function loadCachedQueryData(storyId: string, queryIds: Set<string>): Promise<StoryQueryDataMap> {
@@ -99,7 +98,7 @@ async function loadCachedQueryData(storyId: string, queryIds: Set<string>): Prom
 	return Object.fromEntries(Object.entries(cachedQueryData).filter(([queryId]) => queryIds.has(queryId)));
 }
 
-async function copyClassicStory(story: ForkableStory, chatId: string, owner: ForkOwner): Promise<void> {
+async function copyClassicStory(story: ForkableStory, chatId: string, owner: ForkOwner): Promise<string> {
 	const version = await storyQueries.createStoryVersion({
 		chatId,
 		slug: story.slug,
@@ -113,12 +112,14 @@ async function copyClassicStory(story: ForkableStory, chatId: string, owner: For
 	});
 	await pinStoryMessageToChat({
 		chatId,
+		storyId: version.storyId,
 		slug: story.slug,
 		title: story.title,
 		code: story.code,
 		version: version.version,
 	});
 	await storyFolderQueries.saveStoryInPrivateRoot(owner.userId, owner.projectId, version.storyId);
+	return version.storyId;
 }
 
 async function copyCustomStory(
@@ -126,7 +127,7 @@ async function copyCustomStory(
 	files: StoryFileInput[],
 	chatId: string,
 	owner: ForkOwner,
-): Promise<void> {
+): Promise<string> {
 	const copy = await storyQueries.createCustomStory({ chatId, slug: story.slug, title: story.title });
 	await storyFileQueries.seedDraftFiles(copy.id, files);
 	const published = await publishCustomStoryDraft(copy, owner, {
@@ -140,10 +141,12 @@ async function copyCustomStory(
 	}
 	await pinStoryMessageToChat({
 		chatId,
+		storyId: copy.id,
 		slug: story.slug,
 		title: story.title,
 		code: '',
 		version: published.version,
 		files: published.files,
 	});
+	return copy.id;
 }

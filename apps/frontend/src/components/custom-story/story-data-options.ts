@@ -1,10 +1,12 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type {
 	CustomStoryViewerAccess,
+	StoryMapBoundary,
 	StoryQueryResult,
 	StorySqlRequest,
 	StoryStateChange,
 } from '@nao/shared/story-app';
+import type { StoryImageResult } from '@nao/shared/story-image';
 import type { StoryModelRequest, StoryModelResult } from '@nao/shared/story-models';
 import type { StoryQueryInputs } from '@nao/shared/story-query-inputs';
 import { trpc, trpcClient } from '@/main';
@@ -22,6 +24,7 @@ export type CustomStoryDataSource =
 
 const QUERY_RETRY_DELAY_MS = 1500;
 const MAX_QUERY_RETRIES_WHILE_CHAT_RUNNING = 10;
+const IMAGE_STALE_TIME_MS = 5 * 60 * 1000;
 
 /** Files are readable by the owner and by read-only viewers of the chat, never through a story share link. */
 export type CustomStoryFileSource = Extract<CustomStoryDataSource, { kind: 'owner' | 'viewer' | 'standalone' }>;
@@ -136,7 +139,11 @@ export function querySqlOptions(dataSource: CustomStoryDataSource, queryId: stri
 		});
 	}
 	if (dataSource.kind === 'standalone') {
-		return trpc.standaloneCustomStory.getQuerySql.queryOptions({ storyId: dataSource.storyId, queryId });
+		return trpc.standaloneCustomStory.getQuerySql.queryOptions({
+			storyId: dataSource.storyId,
+			queryId,
+			versionNumber: dataSource.versionNumber,
+		});
 	}
 	const { chatId, storySlug, versionNumber } = dataSource;
 	return trpc.story.getCustomStoryQuerySql.queryOptions({ chatId, storySlug, queryId, versionNumber });
@@ -177,6 +184,69 @@ function chartPluginsOptions(dataSource: CustomStoryDataSource) {
 	}
 	const { chatId, storySlug } = dataSource;
 	return trpc.story.getCustomStoryChartPlugins.queryOptions({ chatId, storySlug });
+}
+
+/** Boundary sets come from the story's own project, like its chart plugins. */
+export async function fetchMapBoundary(
+	queryClient: QueryClient,
+	dataSource: CustomStoryDataSource,
+	key: string,
+): Promise<StoryMapBoundary> {
+	const boundary = await queryClient.fetchQuery({ ...mapBoundaryOptions(dataSource, key), staleTime: 0 });
+	if (!boundary) {
+		throw new Error(`Map boundary "${key}" is not available.`);
+	}
+	return boundary;
+}
+
+function mapBoundaryOptions(dataSource: CustomStoryDataSource, key: string) {
+	if (dataSource.kind === 'viewer') {
+		const { access, storySlug } = dataSource;
+		return trpc.customStoryViewer.getMapBoundary.queryOptions({ access, storySlug, key });
+	}
+	if (dataSource.kind === 'share') {
+		return trpc.storyShare.getCustomStoryMapBoundary.queryOptions({ storyId: dataSource.storyId, key });
+	}
+	if (dataSource.kind === 'standalone') {
+		return trpc.standaloneCustomStory.getMapBoundary.queryOptions({ storyId: dataSource.storyId, key });
+	}
+	const { chatId, storySlug } = dataSource;
+	return trpc.story.getCustomStoryMapBoundary.queryOptions({ chatId, storySlug, key });
+}
+
+export async function fetchStoryImage(
+	queryClient: QueryClient,
+	dataSource: CustomStoryDataSource,
+	src: string,
+): Promise<string> {
+	const result = (await fetchStoryImageBatch(queryClient, dataSource, [src]))[src];
+	if ('error' in result) {
+		throw new Error(result.error);
+	}
+	return result.dataUri;
+}
+
+export function fetchStoryImageBatch(
+	queryClient: QueryClient,
+	dataSource: CustomStoryDataSource,
+	sources: string[],
+): Promise<Record<string, StoryImageResult>> {
+	return queryClient.fetchQuery({ ...imagesOptions(dataSource, sources), staleTime: IMAGE_STALE_TIME_MS });
+}
+
+function imagesOptions(dataSource: CustomStoryDataSource, sources: string[]) {
+	if (dataSource.kind === 'viewer') {
+		const { access, storySlug } = dataSource;
+		return trpc.customStoryViewer.getImages.queryOptions({ access, storySlug, sources });
+	}
+	if (dataSource.kind === 'share') {
+		return trpc.storyShare.getCustomStoryImages.queryOptions({ storyId: dataSource.storyId, sources });
+	}
+	if (dataSource.kind === 'standalone') {
+		return trpc.standaloneCustomStory.getImages.queryOptions({ storyId: dataSource.storyId, sources });
+	}
+	const { chatId, storySlug } = dataSource;
+	return trpc.story.getCustomStoryImages.queryOptions({ chatId, storySlug, sources });
 }
 
 export function narrativesOptions(dataSource: CustomStoryDataSource) {

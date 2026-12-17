@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { stubResizeObserver } from '../../helpers/browser-stubs';
 import { openDropdownMenu } from '../../helpers/dropdown-menu';
 import type { StoryHeaderProps } from '@/components/side-panel/story-header';
 import type { StoryViewMode } from '@/components/side-panel/story-viewer.types';
@@ -11,8 +12,9 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 
 type ClassicStoryHeaderProps = Extract<StoryHeaderProps, { viewMode: StoryViewMode }>;
 
-const { favoritesQuery, mentionedStories } = vi.hoisted(() => ({
+const { favoritesQuery, mentionedStories, movableStory } = vi.hoisted(() => ({
 	favoritesQuery: { data: undefined as { storyIds: string[] } | undefined },
+	movableStory: { value: undefined as { storyId: string; isOwner: boolean } | undefined },
 	mentionedStories: {
 		value: {
 			conversationChatId: null as string | null,
@@ -30,9 +32,23 @@ vi.mock('@/contexts/mentioned-stories', () => ({
 
 vi.mock('@tanstack/react-query', () => ({
 	useQuery: (options: { queryKey?: string[] }) => {
-		return options.queryKey?.[0] === 'favorites' ? favoritesQuery : { data: undefined };
+		switch (options.queryKey?.[0]) {
+			case 'favorites':
+				return favoritesQuery;
+			case 'resolveStory':
+				return { data: { isOwner: true, isArchived: false, projectId: 'project-1' } };
+			case 'currentProject':
+				return { data: { id: 'project-1' } };
+			default:
+				return { data: undefined };
+		}
 	},
 	useMutation: () => ({ mutate: vi.fn(), isPending: false }),
+	useQueryClient: () => ({}),
+}));
+
+vi.mock('@/hooks/use-permissions', () => ({
+	usePermissions: () => ({ isAdmin: false }),
 }));
 
 vi.mock('@/components/editable-story-title', () => ({
@@ -46,7 +62,8 @@ vi.mock('@/components/story-download', () => ({
 
 vi.mock('@/components/story-page-header', () => ({
 	LiveStoryTimestamp: () => null,
-	StoryRefreshFailureBanner: () => null,
+	StoryRefreshButton: () => null,
+	StoryRefreshStatusBanner: () => null,
 }));
 
 vi.mock('@/hooks/use-duplicate-story', () => ({
@@ -59,6 +76,10 @@ vi.mock('@/hooks/use-effective-user-group-features', () => ({
 
 vi.mock('@/hooks/use-is-mobile', () => ({
 	useIsMobile: () => false,
+}));
+
+vi.mock('@/hooks/use-movable-story', () => ({
+	useMovableStory: () => movableStory.value,
 }));
 
 vi.mock('@/hooks/use-toggle-favorite', () => ({
@@ -79,6 +100,22 @@ vi.mock('@/main', () => ({
 			listStories: {
 				queryOptions: () => ({ queryKey: ['stories'] }),
 			},
+			archiveShared: {
+				mutationOptions: () => ({}),
+			},
+			unarchiveShared: {
+				mutationOptions: () => ({}),
+			},
+		},
+		project: {
+			getCurrent: {
+				queryOptions: () => ({ queryKey: ['currentProject'] }),
+			},
+		},
+		monitoring: {
+			getStoryUnseen: {
+				queryOptions: () => ({ queryKey: ['storyMonitoringUnseen'] }),
+			},
 		},
 		feedback: {
 			getStoryFeedback: {
@@ -91,11 +128,18 @@ vi.mock('@/main', () => ({
 	},
 }));
 
-afterEach(cleanup);
+beforeEach(stubResizeObserver);
+
+afterEach(() => {
+	cleanup();
+	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+});
 
 describe('StoryHeader actions', () => {
 	beforeEach(() => {
 		favoritesQuery.data = undefined;
+		movableStory.value = undefined;
 	});
 
 	it('renders a share button that calls onShare', () => {
@@ -126,33 +170,55 @@ describe('StoryHeader actions', () => {
 		expect(screen.queryByRole('button', { name: 'Share' })).toBeNull();
 	});
 
-	it('lists download, favorite, analytics, expand and duplicate in the actions menu', () => {
+	it('lists download, favorite, monitoring, expand, duplicate and archive in the actions menu', () => {
 		renderHeader({ storyId: 'story-1' });
 
 		openDropdownMenu('More actions');
 
 		expect(screen.getByRole('menuitem', { name: 'Download' })).toBeDefined();
-		expect(screen.getByRole('menuitem', { name: 'Favorite' })).toBeDefined();
-		expect(screen.getByRole('menuitem', { name: 'Analytics' })).toBeDefined();
+		expect(screen.getByRole('menuitem', { name: 'Add to favorites' })).toBeDefined();
+		expect(screen.getByRole('menuitem', { name: /^Monitoring/ })).toBeDefined();
 		expect(screen.getByRole('menuitem', { name: 'Expand' })).toBeDefined();
 		expect(screen.getByRole('menuitem', { name: 'Duplicate' })).toBeDefined();
+		expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeDefined();
+	});
+
+	it.each([
+		['can move the story', { storyId: 'story-1', isOwner: true }, 1],
+		['cannot move the story', undefined, 0],
+	])('offers to move the story to a folder only when the user %s', (_, story, expectedCount) => {
+		movableStory.value = story;
+		renderHeader({ storyId: 'story-1' });
+
+		openDropdownMenu('More actions');
+
+		expect(screen.queryAllByRole('menuitem', { name: 'Move to folder' })).toHaveLength(expectedCount);
 	});
 
 	it('only shows the header star once the story is favorited', () => {
 		favoritesQuery.data = { storyIds: ['story-1'] };
 		renderHeader({ storyId: 'story-1' });
 
-		expect(screen.getByRole('button', { name: 'Unfavorite' })).toBeDefined();
+		expect(screen.getByRole('button', { name: 'Remove from favorites' })).toBeDefined();
 
 		openDropdownMenu('More actions');
 
-		expect(screen.getByRole('menuitem', { name: 'Unfavorite' })).toBeDefined();
+		expect(screen.getByRole('menuitem', { name: 'Remove from favorites' })).toBeDefined();
 	});
 
 	it('hides the header star when the story is not favorited', () => {
 		renderHeader({ storyId: 'story-1' });
 
-		expect(screen.queryByRole('button', { name: 'Unfavorite' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Remove from favorites' })).toBeNull();
+	});
+
+	it('offers to select an element of a classic story to ask about', () => {
+		const onSelectingChange = vi.fn();
+		renderHeader({ elementSelection: { isSelecting: false, onSelectingChange } });
+
+		fireEvent.click(screen.getByRole('button', { name: 'Select an element to ask about' }));
+
+		expect(onSelectingChange).toHaveBeenCalledWith(true);
 	});
 });
 
@@ -164,10 +230,11 @@ describe('StoryHeader editing subheader', () => {
 		expect(screen.getByRole('button', { name: /save/i })).toBeDefined();
 	});
 
-	it('hides save controls in Preview mode', () => {
+	it('hides save controls in Preview mode when the story is clean', () => {
 		renderHeader({ viewMode: 'preview' });
 
 		expect(screen.queryByText('Editing')).toBeNull();
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
 		expect(screen.queryByRole('button', { name: /save/i })).toBeNull();
 	});
 
@@ -176,6 +243,118 @@ describe('StoryHeader editing subheader', () => {
 
 		expect(screen.getByText('Editing code')).toBeDefined();
 		expect(screen.getByRole('button', { name: /save/i })).toBeDefined();
+	});
+
+	it('keeps save controls in Preview when the code draft is dirty', () => {
+		renderHeader({ viewMode: 'preview', isCodeDirty: true });
+
+		expect(screen.getByText('Unsaved changes')).toBeDefined();
+		expect(screen.getByRole('button', { name: /save/i })).toBeDefined();
+		expect(screen.getByRole('button', { name: /cancel/i })).toBeDefined();
+	});
+
+	it('keeps save controls on App when custom files are unsaved', () => {
+		const onSave = vi.fn();
+		const onDiscard = vi.fn();
+		render(
+			<TooltipProvider>
+				<StoryHeader
+					title='Revenue'
+					chatId='chat-1'
+					storySlug='revenue'
+					allStories={[]}
+					onSwitchStory={vi.fn()}
+					viewMode='app'
+					onViewModeChange={vi.fn()}
+					unsavedFiles={{ count: 1, onSave, onDiscard }}
+					currentVersion={1}
+					versions={[]}
+					onSelectVersion={vi.fn()}
+					isViewingLatest
+					onRestore={vi.fn()}
+					onShare={vi.fn()}
+					onOpenAnalytics={vi.fn()}
+					onEnlarge={vi.fn()}
+					isShared={false}
+					isAgentRunning={false}
+					isStoryUpdating={false}
+					isReadonlyMode={false}
+					isLive={false}
+					isRefreshing={false}
+					isLiveUpdating={false}
+					onRefreshData={vi.fn()}
+					onOpenLiveSettings={vi.fn()}
+					onClose={vi.fn()}
+				/>
+			</TooltipProvider>,
+		);
+
+		expect(screen.getByText('1 unsaved file')).toBeDefined();
+		fireEvent.click(screen.getByRole('button', { name: /save & publish/i }));
+		fireEvent.click(screen.getByRole('button', { name: /discard/i }));
+
+		expect(onSave).toHaveBeenCalledOnce();
+		expect(onDiscard).toHaveBeenCalledOnce();
+	});
+});
+
+describe('StoryHeader live story hint', () => {
+	const HINT_TITLE = 'Keep this story up to date';
+
+	beforeEach(() => localStorage.clear());
+
+	it.each([
+		['the story is already live', { isLive: true }],
+		['the story is a readonly replay', { isReadonlyMode: true, isReplay: true }],
+		['the agent is still writing it', { isAgentRunning: true }],
+	])('does not point to live mode when %s', (_, overrides) => {
+		renderHeader({ storyId: 'story-1', ...overrides });
+
+		expect(screen.queryByText(HINT_TITLE)).toBeNull();
+	});
+
+	it('opens the live settings from the hint and never hints that story again', () => {
+		const onOpenLiveSettings = vi.fn();
+		renderHeader({ storyId: 'story-1', onOpenLiveSettings });
+
+		fireEvent.click(screen.getByRole('button', { name: 'Set up' }));
+		cleanup();
+		renderHeader({ storyId: 'story-1' });
+
+		expect(onOpenLiveSettings).toHaveBeenCalledOnce();
+		expect(screen.queryByText(HINT_TITLE)).toBeNull();
+	});
+
+	it('hints a story once, even when the panel closes without an answer', () => {
+		renderHeader({ storyId: 'story-1' });
+		expect(screen.getByText(HINT_TITLE)).toBeDefined();
+		cleanup();
+
+		renderHeader({ storyId: 'story-1' });
+
+		expect(screen.queryByText(HINT_TITLE)).toBeNull();
+	});
+
+	it('still shows the hint when the browser refuses to store it', () => {
+		vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+			throw new DOMException('Quota exceeded', 'QuotaExceededError');
+		});
+
+		renderHeader({ storyId: 'story-1' });
+
+		expect(screen.getByText(HINT_TITLE)).toBeDefined();
+	});
+
+	it('stops hinting once three stories were hinted', () => {
+		for (const storyId of ['story-1', 'story-2', 'story-3']) {
+			renderHeader({ storyId });
+			fireEvent.click(screen.getByRole('button', { name: 'Got it' }));
+			cleanup();
+		}
+
+		renderHeader({ storyId: 'story-4' });
+
+		expect(screen.queryByText(HINT_TITLE)).toBeNull();
 	});
 });
 

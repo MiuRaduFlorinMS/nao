@@ -8,10 +8,11 @@ import type { SelectionData } from '@/components/highlight-bubble';
 import type { Chat } from '@/queries/use-chat-query';
 import { NEW_CHAT_ID } from '@/lib/ai';
 import { ChatStoryShortcut } from '@/components/chat-story-shortcut';
-import { StoryViewer } from '@/components/side-panel/story-viewer';
+import { LazyStoryViewer } from '@/components/side-panel/lazy-story-viewer';
 import { DEFAULT_USAGE_SEARCH } from '@/components/settings/usage-route-search';
 import { ChatAccessError } from '@/components/chat-access-error';
-import { ChatArtifactsMenu } from '@/components/chat-artifacts-menu';
+import { ChatArtifactsMenu, useIsChatOverviewDocked } from '@/components/chat-artifacts-menu';
+import { ChatHeaderFeedback } from '@/components/chat-header-feedback';
 import { ExampleProjectInfoCard } from '@/components/example-project-info-card';
 import { ChatInput } from '@/components/chat-input';
 import { ChatMessages } from '@/components/chat-messages/chat-messages';
@@ -21,19 +22,20 @@ import { MobileHeader } from '@/components/mobile-header';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
-import { TrialOnboardingBanner } from '@/components/trial-onboarding-banner';
+import { TrialOnboardingBanner } from '@/components/onboarding/trial-onboarding-banner';
 import { useAgentContext, useAgentMessagesSelector } from '@/contexts/agent.provider';
 import { useCloudSetupState } from '@/hooks/use-cloud-setup-state';
-import { useOnboardingCompletion } from '@/hooks/use-onboarding-completion';
+import { useOnboardingCompletion } from '@/hooks/onboarding/use-onboarding-completion';
 import { useSidePanel } from '@/hooks/use-side-panel';
+import { useChatPanelSections } from '@/hooks/use-user-preferences';
 import { SidePanelProvider } from '@/contexts/side-panel';
 import { EditableChatTitle } from '@/components/editable-chat-title';
 import { useChatQuery } from '@/queries/use-chat-query';
 import { useHeight } from '@/hooks/use-height';
-import { AssetAnalyticsDialog } from '@/components/asset-analytics-dialog';
+import { ChatMonitoringDialog } from '@/components/chat-monitoring-dialog';
 import { ShareDialog } from '@/components/share-dialog';
 import { usePermissions } from '@/hooks/use-permissions';
-import { trpc } from '@/main';
+import { queryClient, trpc } from '@/main';
 import { SelectionProvider } from '@/contexts/text-selection';
 import { chatPendingCitationStore } from '@/stores/chat-pending-citation';
 import { useTrackViewDuration } from '@/hooks/use-track-view-duration';
@@ -45,6 +47,13 @@ import { cn } from '@/lib/utils';
 const SELECTION_FORK_TYPES: ForkMetadata['type'][] = ['chat_selection', 'chat_question', 'story_selection'];
 
 export const Route = createFileRoute('/_sidebar-layout/_chat-layout/$chatId')({
+	loader: ({ params: { chatId } }) => {
+		if (!chatId || chatId === NEW_CHAT_ID) {
+			return;
+		}
+		void queryClient.prefetchQuery(trpc.chat.get.queryOptions({ chatId }));
+		void queryClient.prefetchQuery(trpc.sharedChat.getShareSettings.queryOptions({ chatId }));
+	},
 	component: RouteComponent,
 });
 
@@ -93,11 +102,12 @@ function ChatPage() {
 	}, [shouldRedirectToReplay, chatId, router]);
 
 	const isOnboardingChat = chat.data?.isOnboarding === true;
+	const isSavedChat = Boolean(chatId) && chatId !== NEW_CHAT_ID;
 	const shareQuery = useQuery({
 		...trpc.sharedChat.getShareSettings.queryOptions({ chatId }),
-		enabled: !!chat.data && !shouldShowChatError && !isOnboardingChat,
+		enabled: isSavedChat && !shouldShowChatError && !isOnboardingChat,
 	});
-	const isChatShared = !isRunning && !!shareQuery.data?.shareId;
+	const isChatShared = !!shareQuery.data?.shareId;
 	const currentProject = useQuery(trpc.project.getCurrent.queryOptions());
 	const projects = useQuery(trpc.project.listForCurrentUser.queryOptions());
 	const { complete: onboardingComplete } = useOnboardingCompletion(chatId, isOnboardingChat);
@@ -111,7 +121,11 @@ function ChatPage() {
 	const chatProject = isInMultipleProjects ? projects.data?.find((p) => p.id === chat.data?.projectId) : undefined;
 
 	const containerRef = useRef<HTMLDivElement>(null);
-	const chatColumnRef = useRef<HTMLDivElement>(null);
+	const [chatColumn, setChatColumn] = useState<HTMLDivElement | null>(null);
+	const [panelSections] = useChatPanelSections();
+	const isOverviewDocked = useIsChatOverviewDocked(chatColumn);
+	const showsContextInInput = !panelSections.includes('contextWindow');
+	const showsCostWarningInInput = !isOverviewDocked;
 	const sidePanelRef = useRef<HTMLDivElement>(null);
 	const inputAreaRef = useRef<HTMLDivElement>(null);
 	const inputAreaHeight = useHeight(inputAreaRef);
@@ -143,7 +157,7 @@ function ChatPage() {
 			return;
 		}
 
-		sidePanel.open(<StoryViewer chatId={chatId} storySlug={openStorySlug} />, openStorySlug);
+		sidePanel.open(<LazyStoryViewer chatId={chatId} storySlug={openStorySlug} />, openStorySlug);
 
 		const timer = setTimeout(() => {
 			router.history.replace(router.state.location.href, {
@@ -175,7 +189,7 @@ function ChatPage() {
 			<SelectionProvider resetKey={chatId}>
 				<div className='flex-1 flex min-w-0 bg-background' ref={containerRef}>
 					<div
-						ref={chatColumnRef}
+						ref={setChatColumn}
 						className='flex flex-col h-full flex-1 min-w-0 overflow-hidden justify-center relative'
 						style={{ '--chat-input-height': `${inputAreaHeight}px` } as React.CSSProperties}
 					>
@@ -186,7 +200,7 @@ function ChatPage() {
 							showExampleProjectInfo={isExampleChat && !chat.data?.isOnboarding}
 						/>
 
-						<div className='group/header absolute flex items-center justify-between top-3 inset-x-4 z-20 max-md:hidden'>
+						<div className='group/header @container/chat-header absolute flex items-center justify-between top-3 inset-x-4 z-20 max-md:hidden'>
 							<div className='min-w-0 max-w-[60%] flex flex-row gap-4'>
 								{title && (
 									<EditableChatTitle
@@ -196,7 +210,10 @@ function ChatPage() {
 									/>
 								)}
 								{chatProject && (
-									<Badge variant='outline' className='gap-1 text-muted-foreground w-fit'>
+									<Badge
+										variant='outline'
+										className='gap-1 text-muted-foreground w-fit min-w-0 shrink'
+									>
 										<Folder />
 										<span className='truncate'>{chatProject.name}</span>
 									</Badge>
@@ -216,7 +233,10 @@ function ChatPage() {
 									</Badge>
 								)}
 								{chat.data?.forkMetadata && (
-									<Badge variant='outline' className='gap-1 text-muted-foreground w-fit'>
+									<Badge
+										variant='outline'
+										className='gap-1 text-muted-foreground w-fit min-w-0 shrink'
+									>
 										<GitFork />
 										<span className='truncate'>
 											{chat.data.forkMetadata.type === 'story' ||
@@ -237,8 +257,9 @@ function ChatPage() {
 									</Badge>
 								)}
 							</div>
-							<div className='flex items-center justify-end gap-2'>
+							<div className='flex shrink-0 items-center justify-end gap-2'>
 								{isExampleChat && !chat.data?.isOnboarding && <ExampleProjectInfoCard compact />}
+								<ChatHeaderFeedback chatId={chatId} />
 								<Button
 									variant='ghost'
 									size='icon-sm'
@@ -254,20 +275,23 @@ function ChatPage() {
 									size='icon-sm'
 									className='rounded-full hover:rounded-full border w-auto px-2'
 									onClick={() => setIsShareDialogOpen(true)}
-									disabled={isRunning}
+									disabled={!isSavedChat}
 									aria-label='Share Chat'
 								>
 									<Upload
 										className={cn('size-3', isChatShared && 'text-primary')}
 										strokeWidth={2.25}
 									/>
-									<span className='text-xs'>{isChatShared ? 'Chat shared' : 'Share chat'}</span>
+									<span className='text-xs @max-md/chat-header:hidden'>
+										{isChatShared ? 'Chat shared' : 'Share chat'}
+									</span>
 								</Button>
 								<ChatArtifactsMenu
 									key={chatId}
 									chatId={chatId}
-									chatColumnRef={chatColumnRef}
+									chatColumn={chatColumn}
 									panelClassName='right-0 mt-2'
+									labelClassName='@max-md/chat-header:hidden'
 								/>
 							</div>
 						</div>
@@ -313,10 +337,17 @@ function ChatPage() {
 											</p>
 										</div>
 									) : (
-										<ChatInput variant='onboarding' />
+										<ChatInput
+											variant='onboarding'
+											showsContextWindow={showsContextInInput}
+											showsConversationCostWarning={showsCostWarningInInput}
+										/>
 									)
 								) : (
-									<ChatInput />
+									<ChatInput
+										showsContextWindow={showsContextInInput}
+										showsConversationCostWarning={showsCostWarningInInput}
+									/>
 								)}
 							</div>
 						</div>
@@ -339,12 +370,7 @@ function ChatPage() {
 				onOpenChange={setIsShareDialogOpen}
 				target={{ kind: 'chat', chatId }}
 			/>
-			<AssetAnalyticsDialog
-				open={isAnalyticsOpen}
-				onOpenChange={setIsAnalyticsOpen}
-				assetType='chat'
-				chatId={chatId}
-			/>
+			<ChatMonitoringDialog open={isAnalyticsOpen} onOpenChange={setIsAnalyticsOpen} chatId={chatId} />
 		</SidePanelProvider>
 	);
 }

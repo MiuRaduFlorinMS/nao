@@ -1,7 +1,7 @@
 import type { LlmProvider } from '@nao/shared/types';
 import { isToolUIPart, LanguageModelUsage, ModelMessage, parsePartialJson } from 'ai';
 
-import { getProviderMeta } from '../agents/providers';
+import { resolveModelPrices } from '../agents/model-prices';
 import { type ITokenCounter, tokenCounter } from '../services/token-counter';
 import { CompactionPart, TokenCost, TokenUsage, UIMessage, UIMessagePart, UIToolPart } from '../types/chat';
 import type { CustomModelMetadata, ModelCosts } from '../types/llm';
@@ -9,6 +9,8 @@ import type { CustomModelMetadata, ModelCosts } from '../types/llm';
 const SETTLED_TOOL_STATES = new Set<string>(['output-available', 'output-error', 'output-denied']);
 
 const INTERRUPTED_TOOL_ERROR_TEXT = 'The tool call was interrupted by the user before it could complete.';
+
+const FAILED_REQUEST_ERROR_MAX_LENGTH = 300;
 
 export const MALFORMED_TOOL_INPUT_ERROR_TEXT =
 	'The arguments of this tool call were cut off before they formed valid JSON, so the tool did not run. ' +
@@ -44,11 +46,8 @@ export const convertToCost = (
 	customModels: CustomModelMetadata[] = [],
 	costs?: ModelCosts,
 ): TokenCost => {
-	const builtInCosts = getProviderMeta(provider).models.find((model) => model.id === modelId)?.costPerM;
 	const declaredCosts = customModels.find((m) => m.id === modelId)?.costPerM;
-
-	// Prices declared for a model win over nao's built-in table, token type by token type.
-	const costPerM = builtInCosts || declaredCosts ? { ...builtInCosts, ...declaredCosts } : costs;
+	const costPerM = resolveModelPrices(provider, modelId, declaredCosts) ?? costs;
 
 	if (!costPerM) {
 		return {
@@ -130,6 +129,24 @@ export const joinAllTextParts = (message: UIMessage, separator: string = '\n'): 
 		.join(separator)
 		.trim();
 };
+
+/**
+ * A user message whose request failed before any answer, such as an image the model cannot read,
+ * would make every later request fail too, so the model gets a note in its place.
+ */
+export function excludeFailedRequests(messages: UIMessage[]): UIMessage[] {
+	const lastIndex = messages.length - 1;
+	return messages.map((message, index) =>
+		message.failedRequestError && index < lastIndex
+			? toFailedRequestNote(message, message.failedRequestError)
+			: message,
+	);
+}
+
+function toFailedRequestNote(message: UIMessage, error: string): UIMessage {
+	const text = `[A user message was excluded here because the model request it started failed with: "${error.slice(0, FAILED_REQUEST_ERROR_MAX_LENGTH)}". Its text and attachments are not shown.]`;
+	return { ...message, parts: [{ type: 'text', text }] };
+}
 
 /** Leaves every tool part in a settled state the next model request can be built from. */
 export function settleToolParts(messages: UIMessage[]): Promise<UIMessage[]> {

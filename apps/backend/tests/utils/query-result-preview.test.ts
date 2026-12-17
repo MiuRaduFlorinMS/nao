@@ -4,7 +4,9 @@ import { describe, expect, it } from 'vitest';
 import type { UIMessage } from '../../src/types/chat';
 import {
 	QUERY_RESULT_PREVIEW_ROWS,
-	withQueryResultPreviewsInChat,
+	toChatPreview,
+	toQueryPartColumns,
+	toQueryResultPreview,
 	withQueryResultPreviewsInStream,
 } from '../../src/utils/query-result-preview';
 
@@ -44,7 +46,7 @@ describe('withQueryResultPreviewsInStream', () => {
 	});
 });
 
-describe('withQueryResultPreviewsInChat', () => {
+describe('toChatPreview', () => {
 	it('keeps only the first rows of large query results in the messages', () => {
 		const output = queryOutput(QUERY_RESULT_PREVIEW_ROWS + 1);
 		const chat = {
@@ -66,7 +68,7 @@ describe('withQueryResultPreviewsInChat', () => {
 			],
 		} as unknown as { messages: UIMessage[] };
 
-		const [textPart, queryPart] = withQueryResultPreviewsInChat(chat).messages[0].parts;
+		const [textPart, queryPart] = toChatPreview(chat).messages[0].parts;
 
 		expect(textPart).toEqual({ type: 'text', text: 'Here are the orders' });
 		expect(queryPart).toMatchObject({ output: { row_count: QUERY_RESULT_PREVIEW_ROWS + 1, is_preview: true } });
@@ -74,6 +76,72 @@ describe('withQueryResultPreviewsInChat', () => {
 		expect(chat.messages[0].parts[1]).toMatchObject({
 			output: { data: queryOutput(QUERY_RESULT_PREVIEW_ROWS + 1).data },
 		});
+	});
+
+	it('drops provider metadata except the progress-update flag', () => {
+		const signature = { anthropic: { signature: 'encrypted-reasoning' } };
+		const chat = {
+			messages: [
+				{
+					id: 'message-1',
+					role: 'assistant',
+					parts: [
+						{ type: 'reasoning', text: 'Thinking', providerMetadata: signature },
+						{
+							type: 'reasoning',
+							text: 'Looking at orders',
+							providerMetadata: { anthropic: { ...signature.anthropic, progressUpdate: true } },
+						},
+						{
+							type: 'tool-read',
+							toolCallId: 'call-1',
+							state: 'output-available',
+							input: { file_path: 'a.md' },
+							output: {},
+							callProviderMetadata: signature,
+						},
+					],
+				},
+			],
+		} as unknown as { messages: UIMessage[] };
+
+		const [reasoning, progressUpdate, toolCall] = toChatPreview(chat).messages[0].parts;
+
+		expect(reasoning).toEqual({ type: 'reasoning', text: 'Thinking' });
+		expect(progressUpdate).toEqual({
+			type: 'reasoning',
+			text: 'Looking at orders',
+			providerMetadata: { anthropic: { progressUpdate: true } },
+		});
+		expect(toolCall).not.toHaveProperty('callProviderMetadata');
+	});
+});
+
+describe('toQueryPartColumns', () => {
+	const largeOutput = queryOutput(QUERY_RESULT_PREVIEW_ROWS + 1);
+
+	it.each([
+		{
+			toolName: 'execute_sql',
+			output: largeOutput,
+			expected: { queryId: 'query_abc', toolOutputPreview: toQueryResultPreview(largeOutput) },
+		},
+		{
+			toolName: 'execute_semantic_query',
+			output: queryOutput(QUERY_RESULT_PREVIEW_ROWS),
+			expected: { queryId: 'query_abc', toolOutputPreview: null },
+		},
+		{ toolName: 'page_query_result', output: largeOutput, expected: { queryId: null, toolOutputPreview: null } },
+		{ toolName: 'execute_sql', output: undefined, expected: { queryId: null, toolOutputPreview: null } },
+	])('stores the query id and preview of a $toolName output', ({ toolName, output, expected }) => {
+		expect(toQueryPartColumns(toolName, output)).toEqual(expected);
+	});
+
+	it('keeps only the first rows in the preview', () => {
+		const { toolOutputPreview } = toQueryPartColumns('execute_sql', largeOutput);
+
+		expect(toolOutputPreview).toMatchObject({ is_preview: true, row_count: QUERY_RESULT_PREVIEW_ROWS + 1 });
+		expect((toolOutputPreview as { data: unknown[] }).data).toHaveLength(QUERY_RESULT_PREVIEW_ROWS);
 	});
 });
 

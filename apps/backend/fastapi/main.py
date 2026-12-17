@@ -1,13 +1,19 @@
 import asyncio
+import hashlib
 import math
 import os
 import secrets
 import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 import numpy as np
 import orjson
@@ -16,8 +22,9 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_jsonable_python
+from sqlglot import exp
 
 __all__ = ["BlockedRowAccessTable", "EnforcedRowSecurity", "PredicateRowAccessTable"]
 
@@ -30,11 +37,15 @@ sys.path.insert(0, str(cli_path))
 
 from api_models import (  # noqa: E402
     BlockedRowAccessTable,
+    ColumnSecurity,
     EnforcedRowSecurity,
     ExecuteSQLRequest,
     ExecuteSQLResponse,
     HealthResponse,
+    ListBoardsRequest,
     PredicateRowAccessTable,
+    QueryTag,
+    RenderBoardRequest,
     RowSecurity,
     TableAccess,
     ValidateRowPredicateRequest,
@@ -46,9 +57,11 @@ from nao_core.commands.sync.cleanup import get_database_folder_names  # noqa: E4
 from nao_core.config import NaoConfig, NaoConfigError  # noqa: E402
 from nao_core.config.databases.allow_listed_only_guard import (  # noqa: E402
     AllowListedOnlyGuardError,
+    clear_allowed_context_tables_cache,
     enforce_allow_listed_only,
     query_references_base_tables,
 )
+from nao_core.config.databases.base import DatabaseConfig, TabularResult  # noqa: E402
 from nao_core.config.databases.bigquery import (  # noqa: E402
     BigQueryConfig,
     BigQueryServiceAccountRequired,
@@ -57,11 +70,25 @@ from nao_core.config.databases.column_access import (  # noqa: E402
     ColumnAccessError,
     validate_column_access,
 )
+from nao_core.config.databases.column_catalog import clear_column_catalog_cache  # noqa: E402
+from nao_core.config.databases.duckdb import DuckDBConfig  # noqa: E402
+from nao_core.config.databases.ducklake import DuckLakeConfig  # noqa: E402
+from nao_core.config.databases.query_guard import (  # noqa: E402
+    SQLGLOT_DIALECTS,
+    LiveSchemaMetadataCache,
+    parse_query,
+)
 from nao_core.config.databases.row_security_guard import (  # noqa: E402
     RowSecurityGuardError,
     RowSecurityPolicy,
     enforce_row_security,
     validate_row_security_predicate,
+)
+from nao_core.config.databases.snowflake import SnowflakeConfig  # noqa: E402
+from nao_core.config.secrets import (  # noqa: E402
+    extract_env_references,
+    has_remote_secret_reference,
+    remote_secret_cache_ttl,
 )
 from nao_core.context import get_context_provider  # noqa: E402
 from nao_core.semantic_layer import (  # noqa: E402
@@ -74,8 +101,12 @@ from nao_core.semantic_layer import (  # noqa: E402
     runtime_manifest_path,
 )
 from warehouse_provisioning import (  # noqa: E402
+    ConfluenceContextValidationError,
+    NotionContextValidationError,
     infer_warehouse_error_fields,
     prepare_warehouse_config,
+    validate_confluence_context,
+    validate_notion_context,
     validate_warehouse_credentials,
 )
 
@@ -89,6 +120,7 @@ scheduler = None
 async def lifespan(app: FastAPI):
     """Manage application lifespan - setup scheduler on startup."""
     global scheduler
+    stop_pool_sweep = _start_idle_connection_sweep()
 
     # Setup periodic refresh if configured
     refresh_schedule = os.environ.get("NAO_REFRESH_SCHEDULE")
@@ -113,16 +145,19 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown scheduler
+    # Shutdown scheduler and pooled warehouse connections
     if scheduler:
         scheduler.shutdown(wait=False)
+    stop_pool_sweep()
+    _CONNECTION_POOL.close_all()
+    _CONFIG_CACHE.clear()
 
 
 async def _refresh_context_task():
     """Background task for scheduled context refresh."""
     try:
         provider = get_context_provider()
-        updated = provider.refresh()
+        updated = await asyncio.to_thread(provider.refresh)
         if updated:
             print(f"[Scheduler] Context refreshed at {datetime.now().isoformat()}")
         else:
@@ -195,8 +230,421 @@ class PrepareWarehouseResponse(BaseModel):
     env_vars: dict[str, str]
 
 
+class WarehouseSchemaInventory(BaseModel):
+    schema_name: str = Field(alias="schema", serialization_alias="schema")
+    tables: list[str]
+
+
 class ValidateWarehouseResponse(BaseModel):
     valid: bool
+    schemas: list[WarehouseSchemaInventory]
+
+
+class ValidateNotionRequest(BaseModel):
+    api_key: str
+    pages: list[str]
+
+
+class ValidatedNotionPage(BaseModel):
+    url: str
+    title: str
+
+
+class ValidateNotionResponse(BaseModel):
+    valid: bool
+    pages: list[ValidatedNotionPage]
+
+
+class ValidateConfluenceRequest(BaseModel):
+    base_url: str
+    email: str
+    api_token: str
+    pages: list[str]
+
+
+class ValidateConfluenceResponse(BaseModel):
+    valid: bool
+    pages: list[ValidatedNotionPage]
+
+
+_FileSig = tuple[int, int, int, int]
+_MAX_CONFIG_CACHE_ENTRIES = 128
+_POOL_MAX_IDLE_PER_KEY = 4
+_POOL_MAX_KEYS = 64
+_POOL_IDLE_TTL_SECONDS = 300.0
+_POOL_MAX_AGE_SECONDS = 1800.0
+_POOL_SWEEP_INTERVAL_SECONDS = 60.0
+_RACY_FILE_WINDOW_NS = 2_000_000_000
+
+_RunResult = TypeVar("_RunResult")
+_GUARD_ERRORS = (AllowListedOnlyGuardError, ColumnAccessError, RowSecurityGuardError)
+_CONNECTION_ERROR_SUBSTRINGS = (
+    "closed",
+    "broken pipe",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "server closed the connection",
+    "terminating connection",
+    "lost connection",
+    "not connected",
+    "session expired",
+    "session no longer exists",
+    "eof",
+    "socket",
+    "ssl",
+    "timed out",
+    "timeout",
+    "transport",
+    "disconnected",
+)
+
+
+def _stat_file(path: Path) -> _FileSig | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _changed_since(file_sigs: tuple[tuple[Path, _FileSig | None], ...], started_ns: int) -> bool:
+    """A `from_file` is only known once loaded, so its signature is taken after the load read it.
+
+    One changed around the load, allowing for coarse filesystem timestamps, may hold other content than the
+    one loaded, so the config is not cached then.
+    """
+    threshold_ns = started_ns - _RACY_FILE_WINDOW_NS
+    return any(sig is not None and max(sig[1], sig[2]) >= threshold_ns for _, sig in file_sigs)
+
+
+def _safe_disconnect(conn: Any) -> None:
+    try:
+        conn.disconnect()
+    except Exception:
+        pass
+
+
+def _is_connection_error(error: Exception) -> bool:
+    if isinstance(error, (ConnectionError, TimeoutError, EOFError, BrokenPipeError)):
+        return True
+    name = type(error).__name__.lower()
+    if any(token in name for token in ("operationalerror", "interfaceerror", "connection", "timeout", "disconnect")):
+        return True
+    message = str(error).lower()
+    return any(token in message for token in _CONNECTION_ERROR_SUBSTRINGS)
+
+
+@dataclass
+class _CachedProjectConfig:
+    config: NaoConfig
+    config_sig: _FileSig
+    file_ref_sigs: tuple[tuple[Path, _FileSig | None], ...]
+    env_snapshot: tuple[tuple[str, str | None], ...]
+    expires_at: float | None
+
+
+class _ProjectConfigCache:
+    """Thread-safe LRU cache for loaded NaoConfig instances validated by file mtimes and referenced env vars."""
+
+    def __init__(self, max_entries: int = _MAX_CONFIG_CACHE_ENTRIES) -> None:
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Any, ...], _CachedProjectConfig] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get_or_load(self, project_path: Path, env_vars: dict[str, str] | None) -> NaoConfig:
+        process_env = not is_nao_cloud()
+        config_file = project_path / "nao_config.yaml"
+        config_sig = _stat_file(config_file)
+        if config_sig is None:
+            config = NaoConfig.try_load(
+                project_path,
+                raise_on_error=True,
+                extra_env=env_vars,
+                process_env=process_env,
+            )
+            assert config is not None
+            return config
+
+        try_load_callable = getattr(NaoConfig.try_load, "__func__", NaoConfig.try_load)
+        frozen_env = tuple(sorted(env_vars.items())) if env_vars else ()
+        cache_key = (str(project_path.resolve()), process_env, frozen_env, id(try_load_callable))
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._entries.get(cache_key)
+        if cached is not None and self._is_valid(cached, config_sig, process_env, now):
+            with self._lock:
+                if cache_key in self._entries:
+                    self._entries.move_to_end(cache_key)
+            return cached.config
+
+        raw_content: str | None = None
+        try:
+            raw_content = config_file.read_text(encoding="utf-8-sig")
+        except OSError:
+            pass
+        env_snapshot: tuple[tuple[str, str | None], ...] = ()
+        if raw_content is not None and process_env:
+            env_snapshot = tuple((var, os.environ.get(var)) for var in sorted(extract_env_references(raw_content)))
+        load_started_ns = time.time_ns()
+
+        config = NaoConfig.try_load(
+            project_path,
+            raise_on_error=True,
+            extra_env=env_vars,
+            process_env=process_env,
+        )
+        assert config is not None
+
+        if isinstance(config, NaoConfig):
+            project_root = project_path.resolve()
+            file_ref_sigs = tuple(
+                (ref_path, _stat_file(ref_path))
+                for ref_path in ((project_root / rel).resolve() for rel in config.file_references)
+            )
+            expires_at: float | None = None
+            if raw_content is not None and has_remote_secret_reference(raw_content):
+                ttl = remote_secret_cache_ttl()
+                expires_at = (time.monotonic() + ttl) if ttl > 0 else 0.0
+            if expires_at != 0.0 and not _changed_since(file_ref_sigs, load_started_ns):
+                entry = _CachedProjectConfig(
+                    config=config,
+                    config_sig=config_sig,
+                    file_ref_sigs=file_ref_sigs,
+                    env_snapshot=env_snapshot,
+                    expires_at=expires_at,
+                )
+                with self._lock:
+                    self._entries[cache_key] = entry
+                    self._entries.move_to_end(cache_key)
+                    while len(self._entries) > self._max_entries:
+                        self._entries.popitem(last=False)
+
+        return config
+
+    @staticmethod
+    def _is_valid(
+        entry: _CachedProjectConfig,
+        config_sig: _FileSig,
+        process_env: bool,
+        now: float,
+    ) -> bool:
+        if entry.config_sig != config_sig:
+            return False
+        if entry.expires_at is not None and now >= entry.expires_at:
+            return False
+        if process_env:
+            for var, expected in entry.env_snapshot:
+                if os.environ.get(var) != expected:
+                    return False
+        for ref_path, expected_sig in entry.file_ref_sigs:
+            if _stat_file(ref_path) != expected_sig:
+                return False
+        return True
+
+
+@dataclass(slots=True)
+class _PooledConnection:
+    conn: Any
+    created_at: float
+    last_used: float
+
+
+@dataclass
+class _PoolBucket:
+    idle: deque[_PooledConnection] = field(default_factory=deque)
+    last_used: float = field(default_factory=time.monotonic)
+
+
+class _WarehouseConnectionPool:
+    """Thread-safe checkout/checkin warehouse connection pool with per-warehouse live schema TTL cache."""
+
+    def __init__(
+        self,
+        *,
+        max_idle_per_key: int = _POOL_MAX_IDLE_PER_KEY,
+        max_keys: int = _POOL_MAX_KEYS,
+        idle_ttl_seconds: float = _POOL_IDLE_TTL_SECONDS,
+        max_age_seconds: float = _POOL_MAX_AGE_SECONDS,
+    ) -> None:
+        self._max_idle_per_key = max_idle_per_key
+        self._max_keys = max_keys
+        self._idle_ttl = idle_ttl_seconds
+        self._max_age = max_age_seconds
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[tuple[Any, ...], _PoolBucket] = OrderedDict()
+
+    @staticmethod
+    def is_poolable(db_config: Any, *, for_validation: bool = False) -> bool:
+        if not isinstance(db_config, DatabaseConfig):
+            return False
+        if not for_validation and db_config.requires_user_access_token():
+            return False
+        if isinstance(db_config, DuckDBConfig) and not DuckDBConfig._is_motherduck_path(db_config.path):
+            return False
+        if isinstance(db_config, DuckLakeConfig) and db_config.catalog.type in ("sqlite", "duckdb"):
+            return False
+        return True
+
+    @staticmethod
+    def _pool_key(db_config: DatabaseConfig) -> tuple[Any, ...]:
+        serialized = orjson.dumps(
+            db_config.model_dump(mode="json", by_alias=True),
+            option=orjson.OPT_SORT_KEYS,
+        )
+        digest = hashlib.sha256(serialized).hexdigest()
+        return (
+            type(db_config).__qualname__,
+            digest,
+            id(type(db_config).connect),
+            id(type(db_config).get_schemas),
+            str(getattr(db_config, "_project_path", "") or ""),
+        )
+
+    def checkout(
+        self, db_config: Any, *, for_validation: bool = False
+    ) -> tuple[Any, bool, float, tuple[Any, ...] | None]:
+        if not self.is_poolable(db_config, for_validation=for_validation):
+            return db_config.connect(), False, time.monotonic(), None
+
+        pool_key = self._pool_key(db_config)
+        now = time.monotonic()
+        expired: list[Any] = []
+        reused_entry: _PooledConnection | None = None
+
+        with self._lock:
+            bucket = self._buckets.get(pool_key)
+            if bucket is None:
+                bucket = _PoolBucket(last_used=now)
+                self._buckets[pool_key] = bucket
+                while len(self._buckets) > self._max_keys:
+                    _, evicted = self._buckets.popitem(last=False)
+                    expired.extend(item.conn for item in evicted.idle)
+                    evicted.idle.clear()
+            else:
+                self._buckets.move_to_end(pool_key)
+                bucket.last_used = now
+                while bucket.idle:
+                    candidate = bucket.idle.pop()
+                    if self._is_fresh(candidate, now):
+                        reused_entry = candidate
+                        break
+                    expired.append(candidate.conn)
+
+        for stale in expired:
+            _safe_disconnect(stale)
+
+        if reused_entry is not None:
+            return reused_entry.conn, True, reused_entry.created_at, pool_key
+
+        conn = db_config.connect()
+        return conn, False, time.monotonic(), pool_key
+
+    def checkin(
+        self,
+        pool_key: tuple[Any, ...] | None,
+        conn: Any,
+        *,
+        created_at: float,
+        healthy: bool,
+    ) -> None:
+        now = time.monotonic()
+        if pool_key is None or not healthy or (now - created_at) > self._max_age or not _end_transaction(conn):
+            _safe_disconnect(conn)
+            return
+
+        returned = False
+        with self._lock:
+            bucket = self._buckets.get(pool_key)
+            if bucket is not None and len(bucket.idle) < self._max_idle_per_key:
+                bucket.idle.append(_PooledConnection(conn=conn, created_at=created_at, last_used=now))
+                bucket.last_used = now
+                self._buckets.move_to_end(pool_key)
+                returned = True
+
+        if not returned:
+            _safe_disconnect(conn)
+
+    def close_idle(self) -> None:
+        """Close the connections idle past their TTL, so none holds a warehouse session while the pool is unused."""
+        now = time.monotonic()
+        to_close: list[Any] = []
+        with self._lock:
+            for bucket in self._buckets.values():
+                fresh = [item for item in bucket.idle if self._is_fresh(item, now)]
+                to_close.extend(item.conn for item in bucket.idle if not self._is_fresh(item, now))
+                bucket.idle = deque(fresh)
+        for conn in to_close:
+            _safe_disconnect(conn)
+
+    def close_all(self) -> None:
+        to_close: list[Any] = []
+        with self._lock:
+            for bucket in self._buckets.values():
+                to_close.extend(item.conn for item in bucket.idle)
+                bucket.idle.clear()
+            self._buckets.clear()
+        for conn in to_close:
+            _safe_disconnect(conn)
+
+    def _is_fresh(self, entry: _PooledConnection, now: float) -> bool:
+        return (now - entry.last_used) <= self._idle_ttl and (now - entry.created_at) <= self._max_age
+
+
+def _end_transaction(conn: Any) -> bool:
+    """Roll back the transaction a driver without autocommit (pyodbc for MSSQL and Fabric, oracledb) leaves open.
+
+    Each query otherwise keeps its transaction, and its locks, while the connection waits in the pool.
+    """
+    driver_connection = getattr(conn, "con", conn)
+    if getattr(driver_connection, "autocommit", None) is not False:
+        return True
+    try:
+        driver_connection.rollback()
+        return True
+    except Exception:
+        return False
+
+
+def _start_idle_connection_sweep(every_seconds: float = _POOL_SWEEP_INTERVAL_SECONDS) -> Callable[[], None]:
+    stop = threading.Event()
+
+    def sweep() -> None:
+        while not stop.wait(every_seconds):
+            try:
+                _CONNECTION_POOL.close_idle()
+            except Exception as error:
+                print(f"[Pool] Idle connection sweep failed: {error}")
+
+    threading.Thread(target=sweep, name="warehouse-pool-sweep", daemon=True).start()
+    return stop.set
+
+
+_CONFIG_CACHE = _ProjectConfigCache()
+_CONNECTION_POOL = _WarehouseConnectionPool()
+
+
+def clear_runtime_caches() -> None:
+    """Clear all FastAPI runtime caches and close pooled warehouse connections."""
+    _CONNECTION_POOL.close_all()
+    _CONFIG_CACHE.clear()
+    clear_column_catalog_cache()
+    clear_allowed_context_tables_cache()
+
+
+def _parse_shared_query(sql: str, db_config: Any):
+    dialect = SQLGLOT_DIALECTS.get(db_config.type)
+    if dialect is None:
+        return None
+    try:
+        return parse_query(sql, dialect, ValueError)
+    except Exception:
+        return None
 
 
 def _validate_sql(
@@ -206,9 +654,19 @@ def _validate_sql(
     enforce_excluded_columns: bool,
     conn=None,
     group_allowed_tables: set[tuple[str, str]] | None = None,
+    column_security_policies: dict[tuple[str, str], dict[str, Any]] | None = None,
     row_security_policies: dict[tuple[str, str], RowSecurityPolicy] | None = None,
     database_folder: str | None = None,
 ) -> str:
+    needs_allow_listed = db_config.allow_listed_only or group_allowed_tables is not None
+    needs_column_access = enforce_excluded_columns or bool(column_security_policies)
+    needs_row_security = row_security_policies is not None
+    if not (needs_allow_listed or needs_column_access or needs_row_security):
+        return sql
+
+    shared_expression = _parse_shared_query(sql, db_config)
+    schema_cache = _request_schema_cache(needs_allow_listed, needs_row_security)
+
     validated_sql = enforce_allow_listed_only(
         sql,
         db_config,
@@ -216,18 +674,56 @@ def _validate_sql(
         conn=conn,
         group_allowed_tables=group_allowed_tables,
         database_folder=database_folder,
+        parsed_expression=shared_expression,
+        schema_cache=schema_cache,
     )
-    if enforce_excluded_columns:
+    if needs_column_access:
         validated_sql = validate_column_access(
-            validated_sql, db_config, project_path, database_folder
+            validated_sql,
+            db_config,
+            project_path,
+            database_folder,
+            column_security_policies,
+            enforce_static_exclusions=enforce_excluded_columns,
+            parsed_expression=shared_expression,
         )
     validated_sql = enforce_row_security(
         validated_sql,
         db_config,
         row_security_policies,
         conn=conn,
+        parsed_expression=shared_expression,
+        schema_cache=schema_cache,
     )
     return validated_sql
+
+
+def _request_schema_cache(needs_allow_listed: bool, needs_row_security: bool) -> LiveSchemaMetadataCache | None:
+    """Guards resolve tables on live metadata so a newly created or protected table is never missed.
+
+    This per-request cache only shares one lookup between the two guards.
+    """
+    return LiveSchemaMetadataCache(ttl_seconds=60.0) if needs_allow_listed and needs_row_security else None
+
+
+def _can_use_tabular_execution(db_config: Any) -> bool:
+    if not isinstance(db_config, DatabaseConfig):
+        return False
+    if "execute_sql" in db_config.__dict__:
+        return False
+    return type(db_config).execute_sql in (DatabaseConfig.execute_sql, SnowflakeConfig.execute_sql)
+
+
+def _execute_on_connection(
+    db_config: Any,
+    sql: str,
+    conn: Any,
+    *,
+    prefer_tabular: bool,
+) -> TabularResult | pd.DataFrame:
+    if prefer_tabular and _can_use_tabular_execution(db_config):
+        return db_config.execute_sql_tabular(sql, conn=conn)
+    return db_config.execute_sql(sql, conn=conn)
 
 
 def _execute_sql_with_guards(
@@ -236,11 +732,14 @@ def _execute_sql_with_guards(
     project_path: Path,
     enforce_excluded_columns: bool,
     group_allowed_tables: set[tuple[str, str]] | None,
+    column_security_policies: dict[tuple[str, str], dict[str, Any]] | None,
     row_security_policies: dict[tuple[str, str], RowSecurityPolicy] | None,
     database_folder: str,
-) -> pd.DataFrame:
-    conn = db_config.connect()
-    try:
+    query_tag: QueryTag | None,
+    *,
+    prefer_tabular: bool = False,
+) -> TabularResult | pd.DataFrame:
+    def validate_and_execute(conn: Any) -> TabularResult | pd.DataFrame:
         validated_sql = _validate_sql(
             sql,
             db_config,
@@ -248,21 +747,159 @@ def _execute_sql_with_guards(
             enforce_excluded_columns,
             conn=conn,
             group_allowed_tables=group_allowed_tables,
+            column_security_policies=column_security_policies,
             row_security_policies=row_security_policies,
             database_folder=database_folder,
         )
-        return db_config.execute_sql(validated_sql, conn=conn)
+        return _execute_on_connection(
+            db_config, _tag_sql(validated_sql, query_tag), conn, prefer_tabular=prefer_tabular
+        )
+
+    return _run_on_pooled_connection(db_config, sql, validate_and_execute)
+
+
+def _execute_sql_unguarded_pooled(
+    db_config: Any,
+    tagged_sql: str,
+    *,
+    prefer_tabular: bool,
+) -> TabularResult | pd.DataFrame:
+    if not _CONNECTION_POOL.is_poolable(db_config):
+        if prefer_tabular and _can_use_tabular_execution(db_config):
+            return db_config.execute_sql_tabular(tagged_sql)
+        return db_config.execute_sql(tagged_sql)
+
+    def execute(conn: Any) -> TabularResult | pd.DataFrame:
+        return _execute_on_connection(db_config, tagged_sql, conn, prefer_tabular=prefer_tabular)
+
+    return _run_on_pooled_connection(db_config, tagged_sql, execute)
+
+
+def _run_on_pooled_connection(
+    db_config: Any,
+    sql: str,
+    run: Callable[[Any], _RunResult],
+    *,
+    for_validation: bool = False,
+) -> _RunResult:
+    """Run on a pooled connection and replace a dead reused one once.
+
+    Only a stateless read goes back to the pool, so session changes never reach a later request, and the
+    statement is replayed only when it is such a read or when a guard failed on the dead connection before it ran.
+    A validation never runs the statement itself, so its connection always goes back.
+    """
+    stateless_read = for_validation or _is_stateless_read(sql, db_config)
+    conn, was_reused, created_at, pool_key = _CONNECTION_POOL.checkout(db_config, for_validation=for_validation)
+    try:
+        return _run_and_checkin(run, conn, created_at, pool_key, stateless_read)
+    except Exception as error:
+        if not (was_reused and pool_key is not None and _is_safe_to_replay(error, stateless_read)):
+            raise
+    fresh_conn = db_config.connect()
+    return _run_and_checkin(run, fresh_conn, time.monotonic(), pool_key, stateless_read)
+
+
+def _run_and_checkin(
+    run: Callable[[Any], _RunResult],
+    conn: Any,
+    created_at: float,
+    pool_key: tuple[Any, ...] | None,
+    stateless_read: bool,
+) -> _RunResult:
+    healthy = False
+    try:
+        result = run(conn)
+        healthy = stateless_read
+        return result
+    except _GUARD_ERRORS as error:
+        healthy = not _is_guard_connection_failure(error)
+        raise
     finally:
-        conn.disconnect()
+        _CONNECTION_POOL.checkin(pool_key, conn, created_at=created_at, healthy=healthy)
 
 
-def _query_result_response(df: pd.DataFrame, dialect: str) -> Response:
-    """Results can hold hundreds of thousands of rows: serialize column by column and skip response model validation."""
-    columns = [str(column) for column in df.columns]
-    column_values = [_column_values(df.iloc[:, index]) for index in range(len(columns))]
-    data = [dict(zip(columns, row)) for row in zip(*column_values)]
+def _is_safe_to_replay(error: Exception, stateless_read: bool) -> bool:
+    if isinstance(error, _GUARD_ERRORS):
+        return _is_guard_connection_failure(error)
+    return stateless_read and _is_connection_error(error)
+
+
+def _is_guard_connection_failure(error: Exception) -> bool:
+    cause = error.__cause__
+    return isinstance(cause, Exception) and _is_connection_error(cause)
+
+
+def _is_stateless_read(sql: str, db_config: Any) -> bool:
+    """A single query whose every function SQLGlot knows as a pure one, so it can be replayed and its session reused.
+
+    A function SQLGlot does not know (nextval, set_config, pg_advisory_lock, a UDF) may write or change the session,
+    and so may Oracle and Snowflake `sequence.NEXTVAL`, which parses as a column. Locks and table hints hold the
+    session's locks, `@v := ...` and `@@x` read or set session variables, and a MySQL `/*! ... */` comment runs
+    code that SQLGlot drops as a comment.
+    """
+    if "/*!" in sql:
+        return False
+    expression = _parse_shared_query(sql, db_config)
+    if expression is None or any(expression.find_all(*_SESSION_STATE_EXPRESSIONS)):
+        return False
+    return not any(column.name.casefold() == "nextval" for column in expression.find_all(exp.Column))
+
+
+_SESSION_STATE_EXPRESSIONS = (
+    exp.Into,
+    exp.DML,
+    exp.DDL,
+    exp.Anonymous,
+    exp.NextValueFor,
+    exp.Lock,
+    exp.WithTableHint,
+    exp.PropertyEQ,
+    exp.Parameter,
+    exp.SessionParameter,
+)
+
+
+def _tag_sql(sql: str, query_tag: QueryTag | None) -> str:
+    """Tag the query with a comment for the warehouse's query history, once validated so no guard rewrites it away.
+
+    The text cannot close the comment or open a nested one, and the space after the opening delimiter
+    keeps it from reading as a hint or as MySQL executable code.
+    """
+    if query_tag is None:
+        return sql
+    text = query_tag.comment.replace("*/", "* /").replace("/*", "/ *")
+    comment = f"/* {text} */"
+    if query_tag.position == "start":
+        return f"{comment}\n{sql}"
+    statement = sql.rstrip()
+    if statement.endswith(";"):
+        return f"{statement[:-1]}\n{comment};"
+    return f"{statement}\n{comment}"
+
+
+def _query_result_response(
+    result: TabularResult | pd.DataFrame,
+    dialect: str,
+    extra_fields: dict[str, Any] | None = None,
+) -> Response:
+    """Results can hold hundreds of thousands of rows: serialize directly to JSON and skip response model validation."""
+    if isinstance(result, TabularResult):
+        columns = [str(column) for column in result.columns]
+        data = [dict(zip(columns, row)) for row in result.rows]
+    else:
+        columns = [str(column) for column in result.columns]
+        column_values = [_column_values(result.iloc[:, index]) for index in range(len(columns))]
+        data = [dict(zip(columns, row)) for row in zip(*column_values)]
+    payload: dict[str, Any] = {
+        "data": data,
+        "row_count": len(data),
+        "columns": columns,
+        "dialect": dialect,
+    }
+    if extra_fields:
+        payload.update(extra_fields)
     content = orjson.dumps(
-        {"data": data, "row_count": len(data), "columns": columns, "dialect": dialect},
+        payload,
         default=_json_fallback,
         option=orjson.OPT_SERIALIZE_NUMPY,
     )
@@ -348,14 +985,7 @@ def _load_project_config(
     project_path: Path, env_vars: dict[str, str] | None
 ) -> NaoConfig:
     """On nao Cloud the config is a tenant's: it resolves from the project's variables, never from this process."""
-    config = NaoConfig.try_load(
-        project_path,
-        raise_on_error=True,
-        extra_env=env_vars,
-        process_env=not is_nao_cloud(),
-    )
-    assert config is not None
-    return config
+    return _CONFIG_CACHE.get_or_load(project_path, env_vars)
 
 
 def _load_database(request: ExecuteSQLRequest) -> tuple[Path, Any, str]:
@@ -454,6 +1084,43 @@ def _active_group_allowed_tables(
     }
 
 
+def _active_column_security_policies(
+    column_security: ColumnSecurity,
+    db_config: Any,
+    database_folder: str,
+) -> dict[tuple[str, str], dict[str, Any]] | None:
+    if not column_security.enforced:
+        return None
+
+    database_folder_name = database_folder.removeprefix("database=")
+    database_type = str(db_config.type).lower()
+    policies: dict[tuple[str, str], dict[str, Any]] = {}
+    active_identities: set[tuple[str, str]] = set()
+    for entry in column_security.tables:
+        if (
+            entry.database_type.lower() != database_type
+            or entry.database != database_folder_name
+        ):
+            continue
+        identity = (entry.schema_name, entry.table)
+        if identity in active_identities:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate column security policy for {entry.schema_name}.{entry.table}.",
+            )
+        active_identities.add(identity)
+        if entry.access == "full":
+            continue
+        if entry.access == "blocked":
+            policies[identity] = {"access": "blocked", "reason": entry.reason}
+        else:
+            policies[identity] = {
+                "access": "restricted",
+                "denied_columns": entry.denied_columns,
+            }
+    return policies
+
+
 def _active_row_security_policies(
     row_security: RowSecurity,
     db_config: Any,
@@ -492,51 +1159,45 @@ def _active_row_security_policies(
     return policies
 
 
-def _is_azure_entra_id(db_config: Any) -> bool:
-    return getattr(getattr(db_config, "auth_mode", None), "value", None) == (
-        "azure_entra_id"
-    )
-
-
-def _assert_azure_request_can_validate(
+def _assert_token_request_can_validate(
     request: ExecuteSQLRequest,
     db_config: Any,
     group_allowed_tables: set[tuple[str, str]] | None,
+    column_security_policies: dict[tuple[str, str], dict[str, Any]] | None,
     row_security_policies: dict[tuple[str, str], RowSecurityPolicy] | None,
 ) -> None:
-    if not _is_azure_entra_id(db_config):
+    if not db_config.requires_user_access_token():
         return
-    if not request.azure_access_token:
+    if not request.user_access_token:
         raise HTTPException(
             status_code=400,
             detail=(
-                "azure_access_token is required when the database auth_mode is "
-                "'azure_entra_id'. Runtime queries must use the end user's access "
-                "token; any configured user/password is only used by nao sync."
+                f"Database '{db_config.name}' runs queries as the signed-in user, "
+                "but nao has no access token for them. Sign in to nao with the "
+                "identity provider connected to the warehouse; the configured "
+                "credentials are only used by nao sync."
             ),
         )
 
     table_validation_enabled = (
         db_config.allow_listed_only
         or group_allowed_tables is not None
+        or column_security_policies is not None
         or row_security_policies is not None
     )
     if (
         table_validation_enabled
         and query_references_base_tables(request.sql, db_config.type)
-        and (
-            not getattr(db_config, "user", None)
-            or not getattr(db_config, "password", None)
-        )
+        and not db_config.has_sync_credentials()
     ):
         raise HTTPException(
             status_code=400,
             detail=(
-                "Queries that reference tables require sync user and password "
-                "when table access validation is enabled with auth_mode "
-                "'azure_entra_id'. These credentials are used only to validate "
-                "the query against the live schema and context rules; the query "
-                "still executes with the end user's access token."
+                "Queries that reference tables require sync credentials when "
+                "table access validation is enabled on a database that runs "
+                "queries as the signed-in user. These credentials are used only "
+                "to validate the query against the live schema and context rules; "
+                "the query still executes with the end user's access token."
             ),
         )
 
@@ -546,21 +1207,48 @@ def _validate_request(
     db_config: Any,
     project_path: Path,
     group_allowed_tables: set[tuple[str, str]] | None,
+    column_security_policies: dict[tuple[str, str], dict[str, Any]] | None,
     row_security_policies: dict[tuple[str, str], RowSecurityPolicy] | None,
     database_folder: str,
 ) -> str:
-    _assert_azure_request_can_validate(
-        request, db_config, group_allowed_tables, row_security_policies
-    )
-    return _validate_sql(
-        request.sql,
+    _assert_token_request_can_validate(
+        request,
         db_config,
-        project_path,
-        request.enforce_excluded_columns,
-        group_allowed_tables=group_allowed_tables,
-        row_security_policies=row_security_policies,
-        database_folder=database_folder,
+        group_allowed_tables,
+        column_security_policies,
+        row_security_policies,
     )
+    needs_live_connection = (
+        db_config.allow_listed_only
+        or group_allowed_tables is not None
+        or row_security_policies is not None
+    ) and query_references_base_tables(request.sql, db_config.type)
+    if not needs_live_connection:
+        return _validate_sql(
+            request.sql,
+            db_config,
+            project_path,
+            request.enforce_excluded_columns,
+            group_allowed_tables=group_allowed_tables,
+            column_security_policies=column_security_policies,
+            row_security_policies=row_security_policies,
+            database_folder=database_folder,
+        )
+
+    def validate(conn: Any) -> str:
+        return _validate_sql(
+            request.sql,
+            db_config,
+            project_path,
+            request.enforce_excluded_columns,
+            conn=conn,
+            group_allowed_tables=group_allowed_tables,
+            column_security_policies=column_security_policies,
+            row_security_policies=row_security_policies,
+            database_folder=database_folder,
+        )
+
+    return _run_on_pooled_connection(db_config, request.sql, validate, for_validation=True)
 
 
 # =============================================================================
@@ -592,66 +1280,165 @@ async def health_check():
 @app.post("/execute_sql", response_model=ExecuteSQLResponse, dependencies=internal_only)
 def execute_sql(request: ExecuteSQLRequest):
     try:
-        project_path, db_config, database_folder = _load_database(request)
-        group_allowed_tables = _active_group_allowed_tables(
-            request.table_access, db_config, database_folder
-        )
-        row_security_policies = _active_row_security_policies(
-            request.row_security, db_config, database_folder
-        )
-        try:
-            if _is_azure_entra_id(db_config):
-                validated_sql = _validate_request(
-                    request,
-                    db_config,
-                    project_path,
-                    group_allowed_tables,
-                    row_security_policies,
-                    database_folder,
-                )
-                df = db_config.execute_sql_with_token(
-                    validated_sql,
-                    request.azure_access_token,
-                )
-            elif (
-                db_config.allow_listed_only
-                or group_allowed_tables is not None
-                or row_security_policies is not None
-            ):
-                df = _execute_sql_with_guards(
-                    request.sql,
-                    db_config,
-                    project_path,
-                    request.enforce_excluded_columns,
-                    group_allowed_tables,
-                    row_security_policies,
-                    database_folder,
-                )
-            else:
-                validated_sql = _validate_request(
-                    request,
-                    db_config,
-                    project_path,
-                    group_allowed_tables,
-                    row_security_policies,
-                    database_folder,
-                )
-                df = db_config.execute_sql(validated_sql)
-        except (
-            AllowListedOnlyGuardError,
-            ColumnAccessError,
-            RowSecurityGuardError,
-        ) as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        return _query_result_response(df, db_config.type)
+        result, dialect = _run_sql_tabular(request)
+        return _query_result_response(result, dialect)
     except HTTPException:
         raise
+    except (
+        AllowListedOnlyGuardError,
+        ColumnAccessError,
+        RowSecurityGuardError,
+    ) as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except NaoConfigError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except BigQueryServiceAccountRequired as e:
         raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _run_sql_for_database(
+    request: ExecuteSQLRequest,
+    project_path: Path,
+    db_config: Any,
+    database_folder: str,
+    *,
+    prefer_tabular: bool,
+) -> tuple[TabularResult | pd.DataFrame, str]:
+    group_allowed_tables = _active_group_allowed_tables(
+        request.table_access, db_config, database_folder
+    )
+    column_security_policies = _active_column_security_policies(
+        request.column_security, db_config, database_folder
+    )
+    row_security_policies = _active_row_security_policies(
+        request.row_security, db_config, database_folder
+    )
+    if db_config.requires_user_access_token():
+        validated_sql = _validate_request(
+            request,
+            db_config,
+            project_path,
+            group_allowed_tables,
+            column_security_policies,
+            row_security_policies,
+            database_folder,
+        )
+        result: TabularResult | pd.DataFrame = db_config.execute_sql_with_token(
+            _tag_sql(validated_sql, request.query_tag),
+            request.user_access_token,
+        )
+    elif (
+        db_config.allow_listed_only
+        or group_allowed_tables is not None
+        or column_security_policies is not None
+        or row_security_policies is not None
+    ):
+        result = _execute_sql_with_guards(
+            request.sql,
+            db_config,
+            project_path,
+            request.enforce_excluded_columns,
+            group_allowed_tables,
+            column_security_policies,
+            row_security_policies,
+            database_folder,
+            request.query_tag,
+            prefer_tabular=prefer_tabular,
+        )
+    else:
+        validated_sql = _validate_request(
+            request,
+            db_config,
+            project_path,
+            group_allowed_tables,
+            column_security_policies,
+            row_security_policies,
+            database_folder,
+        )
+        result = _execute_sql_unguarded_pooled(
+            db_config,
+            _tag_sql(validated_sql, request.query_tag),
+            prefer_tabular=prefer_tabular,
+        )
+    return result, db_config.type
+
+
+def _run_sql_tabular(
+    request: ExecuteSQLRequest,
+) -> tuple[TabularResult | pd.DataFrame, str]:
+    project_path, db_config, database_folder = _load_database(request)
+    return _run_sql_for_database(
+        request, project_path, db_config, database_folder, prefer_tabular=True
+    )
+
+
+def _run_sql(request: ExecuteSQLRequest) -> tuple[pd.DataFrame, str]:
+    """Runs the request's SQL on its database under every guard the request enforces."""
+    project_path, db_config, database_folder = _load_database(request)
+    result, dialect = _run_sql_for_database(
+        request, project_path, db_config, database_folder, prefer_tabular=False
+    )
+    assert isinstance(result, pd.DataFrame)
+    return result, dialect
+
+
+@app.post("/dbt_charts/render", dependencies=internal_only)
+def render_dbt_charts_board(request: RenderBoardRequest):
+    """Each query of the board runs as its own guarded `/execute_sql` request on the database it names."""
+    dbt_charts = _load_dbt_charts()
+    try:
+        project_path = Path(request.nao_project_folder)
+        config = _load_project_config(project_path, request.env_vars)
+
+        def run_sql(database: str, sql: str) -> pd.DataFrame:
+            query_tag = request.query_tags.get(database, request.query_tag)
+            query = request.model_copy(
+                update={"sql": sql, "database_id": database, "query_tag": query_tag}
+            )
+            return _run_sql(query)[0]
+
+        return asdict(
+            dbt_charts.render_board(
+                request.board,
+                path=request.path,
+                project_path=project_path,
+                databases={db.name: db.type for db in config.databases},
+                run_sql=run_sql,
+                variables=request.variables,
+                format=request.format,
+            )
+        )
+    except NaoConfigError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/dbt_charts/boards", dependencies=internal_only)
+def list_dbt_charts_boards(request: ListBoardsRequest):
+    """The board files of the project, wherever its folders and synced repositories keep them."""
+    boards = _load_dbt_charts().list_boards(Path(request.nao_project_folder))
+    return {"boards": [asdict(board) for board in boards]}
+
+
+@app.get("/dbt_charts/skills/{name}", dependencies=internal_only)
+def read_dbt_charts_skill(name: str):
+    body = _load_dbt_charts().read_skill(name)
+    if body is None:
+        raise HTTPException(status_code=404, detail=f"dbt Charts has no skill '{name}'")
+    return {"body": body}
+
+
+def _load_dbt_charts():
+    """dbt Charts is an optional dependency, and a heavy one: it loads with the first board."""
+    try:
+        from nao_core import dbt_charts
+    except ImportError as error:
+        raise HTTPException(
+            status_code=501,
+            detail='dbt Charts is not installed: pip install "nao-core[dbt-charts]"',
+        ) from error
+    return dbt_charts
 
 
 @app.post(
@@ -665,6 +1452,9 @@ def validate_sql(request: ExecuteSQLRequest):
         group_allowed_tables = _active_group_allowed_tables(
             request.table_access, db_config, database_folder
         )
+        column_security_policies = _active_column_security_policies(
+            request.column_security, db_config, database_folder
+        )
         row_security_policies = _active_row_security_policies(
             request.row_security, db_config, database_folder
         )
@@ -674,6 +1464,7 @@ def validate_sql(request: ExecuteSQLRequest):
                 db_config,
                 project_path,
                 group_allowed_tables,
+                column_security_policies,
                 row_security_policies,
                 database_folder,
             )
@@ -722,7 +1513,7 @@ async def validate_row_predicate(request: ValidateRowPredicateRequest):
 def compile_semantic_query(request: CompileSemanticQueryRequest):
     """Compile a metric query to SQL with the project's semantic layer. Execution stays with /execute_sql."""
     try:
-        engine, db_config = _load_semantic_layer(
+        engine, db_config, _ = _load_semantic_layer(
             request.nao_project_folder, request.env_vars
         )
         sql = engine.compile(
@@ -759,7 +1550,9 @@ def compile_semantic_query(request: CompileSemanticQueryRequest):
 def describe_semantic_layer(request: SemanticLayerCatalogRequest):
     """List the metrics and dimensions a semantic query can reference, e.g. to autocomplete an editor."""
     try:
-        engine, _ = _load_semantic_layer(request.nao_project_folder, request.env_vars)
+        engine, _, _ = _load_semantic_layer(
+            request.nao_project_folder, request.env_vars
+        )
         return SemanticLayerCatalogResponse(
             metrics=[
                 SemanticLayerMetric(
@@ -807,7 +1600,7 @@ def _load_semantic_layer(project_folder: str, env_vars: dict[str, str] | None):
     engine = MetricFlowSemanticLayer.load(
         runtime_manifest_path(semantic_layer, project_path), dialect
     )
-    return engine, db_config
+    return engine, db_config, config
 
 
 def _resolve_semantic_layer_database(config: NaoConfig, database_name: str | None):
@@ -836,10 +1629,10 @@ def _resolve_semantic_layer_database(config: NaoConfig, database_name: str | Non
 )
 async def validate_warehouse(request: PrepareWarehouseRequest):
     try:
-        await asyncio.to_thread(
+        schemas = await asyncio.to_thread(
             validate_warehouse_credentials, request.provider, request.credentials
         )
-        return ValidateWarehouseResponse(valid=True)
+        return ValidateWarehouseResponse(valid=True, schemas=schemas)
     except ValidationError as error:
         fields = sorted(
             {
@@ -902,6 +1695,52 @@ async def prepare_warehouse(request: PrepareWarehouseRequest):
         ) from error
 
 
+@app.post(
+    "/context/notion/validate",
+    response_model=ValidateNotionResponse,
+    dependencies=internal_only,
+)
+async def validate_notion(request: ValidateNotionRequest):
+    try:
+        pages = await asyncio.to_thread(
+            validate_notion_context,
+            request.api_key,
+            request.pages,
+        )
+        return ValidateNotionResponse(valid=True, pages=pages)
+    except NotionContextValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not access the selected Notion pages",
+        ) from error
+
+
+@app.post(
+    "/context/confluence/validate",
+    response_model=ValidateConfluenceResponse,
+    dependencies=internal_only,
+)
+async def validate_confluence(request: ValidateConfluenceRequest):
+    try:
+        pages = await asyncio.to_thread(
+            validate_confluence_context,
+            request.base_url,
+            request.email,
+            request.api_token,
+            request.pages,
+        )
+        return ValidateConfluenceResponse(valid=True, pages=pages)
+    except ConfluenceContextValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not access the selected Confluence pages",
+        ) from error
+
+
 if __name__ == "__main__":
     should_reload = "--reload" in sys.argv[1:]
     uvicorn.run(
@@ -909,5 +1748,7 @@ if __name__ == "__main__":
         host="127.0.0.1",
         port=port,
         reload=should_reload,
-        reload_dirs=[str(fastapi_path), str(cli_path / "nao_core")] if should_reload else None,
+        reload_dirs=[str(fastapi_path), str(cli_path / "nao_core")]
+        if should_reload
+        else None,
     )

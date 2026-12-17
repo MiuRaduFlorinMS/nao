@@ -1,11 +1,11 @@
-import { memo, useCallback, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowUpRight } from 'lucide-react';
 import type { CitationPayload, ColumnLineageNode } from '@nao/shared';
 import { cn } from '@/lib/utils';
-import { formatSQL } from '@/lib/sql-formatter';
+import { formatSQLAsync } from '@/lib/sql-formatter-async';
 import { trpc } from '@/main';
-import { useSidePanel } from '@/contexts/side-panel';
+import { useSidePanelActions } from '@/contexts/side-panel';
 import { SidePanelHeader } from '@/components/side-panel/side-panel-header';
 
 const HOVER_DELAY_MS = 500;
@@ -24,7 +24,7 @@ export const CitationPopover = memo(
 		const hasOpened = useRef(false);
 		const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 		const triggerRef = useRef<HTMLSpanElement>(null);
-		const { open: openSidePanel } = useSidePanel();
+		const { open: openSidePanel } = useSidePanelActions();
 
 		if (isOpen) {
 			hasOpened.current = true;
@@ -74,7 +74,7 @@ export const CitationPopover = memo(
 const PopoverContent = memo(
 	({ data, topOffset, onExpand }: { data: CitationPayload; topOffset: number; onExpand: () => void }) => {
 		return (
-			<div className='absolute left-full z-50 pl-2' style={{ top: topOffset }}>
+			<div className='absolute left-full z-50 pl-2' style={{ top: topOffset }} data-overflows-chat-group>
 				<div
 					className={cn(
 						'w-[420px] max-h-[400px] overflow-auto',
@@ -125,13 +125,28 @@ const PopoverContent = memo(
 );
 
 function CitationSidePanel({ data }: { data: CitationPayload }) {
+	const [formattedSql, setFormattedSql] = useState(data.sql_query);
+
+	useEffect(() => {
+		let active = true;
+		setFormattedSql(data.sql_query);
+		void formatSQLAsync(data.sql_query).then((formatted) => {
+			if (active) {
+				setFormattedSql(formatted);
+			}
+		});
+		return () => {
+			active = false;
+		};
+	}, [data.sql_query]);
+
 	return (
 		<div className='flex h-full min-h-0 flex-col bg-background'>
 			<SidePanelHeader title='Citation' label='Column lineage' />
 			<div className='flex-1 space-y-4 overflow-y-auto p-4'>
 				<CitationSection title='SQL Query'>
 					<pre className='overflow-x-auto rounded bg-muted p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap'>
-						{formatSQL(data.sql_query)}
+						{formattedSql}
 					</pre>
 				</CitationSection>
 

@@ -12,6 +12,7 @@ from .databases import (
     PostgresConfig,
     RedshiftConfig,
     SnowflakeConfig,
+    StarburstConfig,
     StarRocksConfig,
     TrinoConfig,
 )
@@ -27,6 +28,7 @@ from .llm import (
 )
 from .metabase import MetabaseConfig
 from .obsidian import ObsidianConfig
+from .query_tag import QueryTagConfig, QueryTagPosition
 from .slack import SlackConfig
 from .tableau import TableauConfig
 from .test import ComparisonConfig, TestConfig, TestModelConfig
@@ -44,6 +46,7 @@ __all__ = [
     "PostgresConfig",
     "MssqlConfig",
     "RedshiftConfig",
+    "StarburstConfig",
     "StarRocksConfig",
     "TrinoConfig",
     "DatabaseType",
@@ -57,6 +60,8 @@ __all__ = [
     "SlackConfig",
     "MetabaseConfig",
     "TableauConfig",
+    "QueryTagConfig",
+    "QueryTagPosition",
     "ConfluenceConfig",
     "ObsidianConfig",
     "ComparisonConfig",

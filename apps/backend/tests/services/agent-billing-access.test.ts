@@ -24,6 +24,7 @@ vi.mock('../../src/queries/project.queries', () => ({
 }));
 vi.mock('../../src/services/cloud-billing-access.service', () => ({
 	assertProjectCloudBillingAccess: mocks.assertProjectCloudBillingAccess,
+	assertProjectUserHasSeat: vi.fn(),
 }));
 vi.mock('../../src/services/account-status.service', () => ({
 	assertUserIsActive: mocks.assertUserIsActive,
@@ -114,7 +115,7 @@ describe('agent route billing access', () => {
 		mocks.getUserRoleInProject.mockResolvedValue('user');
 		mocks.isOnboardingChat.mockResolvedValue(false);
 		mocks.assertProjectCloudBillingAccess.mockRejectedValue(accessError);
-		await agentRoutes({ addHook: mocks.addHook, post: mocks.post } as never);
+		await agentRoutes({ addHook: mocks.addHook, post: mocks.post, get: vi.fn() } as never);
 		const handler = mocks.post.mock.calls[0][2] as (request: unknown, reply: unknown) => Promise<unknown>;
 
 		await expect(
@@ -130,7 +131,7 @@ describe('agent route billing access', () => {
 			),
 		).rejects.toBe(accessError);
 
-		expect(mocks.assertProjectCloudBillingAccess).toHaveBeenCalledWith('project-1');
+		expect(mocks.assertProjectCloudBillingAccess).toHaveBeenCalledWith('project-1', 'user-1');
 		expect(mocks.handleAgentRoute).not.toHaveBeenCalled();
 	});
 });

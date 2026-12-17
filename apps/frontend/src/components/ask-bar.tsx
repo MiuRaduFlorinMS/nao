@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
-import { ArrowUp, ChevronDown, ChevronUp, Loader2, Maximize2, MessageCircle, Square, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronUp, Loader2, Maximize2, MessageCircle, Paperclip, Square, X } from 'lucide-react';
+import { IMAGE_ATTACHMENT_ACCEPT } from '@nao/shared/attachments';
 import { MAX_CITATIONS_PER_MESSAGE } from '@nao/shared/types';
+import { randomUUID } from '@nao/shared/utils';
 import type { FormEvent, ReactNode, RefObject } from 'react';
 import type { PromptHandle, SelectedMention } from 'prompt-mentions';
 import type { UIMessage } from '@nao/backend/chat';
 
 import type { CitationData } from '@nao/shared/types';
+import type { ImageUploadData } from '@nao/shared/attachments';
 import type { SelectionData } from '@/components/highlight-bubble';
 import type { AskQuestion, AskSelection } from '@/stores/ask-bar';
 import type { PendingCitation } from '@/stores/chat-pending-citation';
-import type { SubmittedMessage } from '@/hooks/use-agent';
+import type { AgentRequestBodyGetter, SubmittedMessage } from '@/hooks/use-agent';
 import { ChatInputAnimatedBorder } from '@/components/chat-input-animated-border';
+import { ChatInputAttachmentPreview } from '@/components/chat-input-attachment-preview';
 import { ChatPrompt } from '@/components/chat-input-prompt';
 import { ChatMessagesContent } from '@/components/chat-messages/chat-messages';
 import { CitationPillPreview } from '@/components/citation-pill-preview';
@@ -19,11 +23,13 @@ import { HighlightBubble } from '@/components/highlight-bubble';
 import { Button } from '@/components/ui/button';
 import { Conversation, ConversationContent, ConversationScrollButton } from '@/components/ui/conversation';
 import { TextShimmer } from '@/components/ui/text-shimmer';
-import { AgentProvider, useAgentContext, useAgentMessages } from '@/contexts/agent.provider';
+import { AgentProvider, useAgentContext, useAgentMessagesSelector } from '@/contexts/agent.provider';
 import { FollowUpFiller, SetChatInputCallbackProvider } from '@/contexts/set-chat-input-callback';
 import { SelectionProvider } from '@/contexts/text-selection';
+import { useAttachmentUpload } from '@/hooks/use-attachment-upload';
 import { ChatIdContext, useChatId } from '@/hooks/use-chat-id';
 import { useCitationPills } from '@/hooks/use-citation-pills';
+import { useFollowUpNavigation } from '@/hooks/use-follow-up-navigation';
 import { useIsPromptMultiline } from '@/hooks/use-is-prompt-multiline';
 import { useOpenCitation } from '@/hooks/use-open-citation';
 import { capCitationText, isSameCitation, replacePromptText, toContextMentions } from '@/lib/citation-mention';
@@ -43,10 +49,13 @@ export interface AskMessage {
 	text: string;
 	citations: CitationData[];
 	mentions: SelectedMention[];
+	images?: ImageUploadData[];
 }
 
 const NO_SESSION: AskSession = { chatId: null, citations: [], isPanelOpen: false };
 const ASK_ERROR_MESSAGE = "Couldn't ask this question. Try again.";
+const DOCUMENTS_DISABLED_REASON = 'Quick questions only take images.';
+const ASK_BAR_INSET_PROPERTY = '--ask-bar-inset';
 
 /**
  * A floating input at the bottom of the page: asking opens the conversation in a panel beside the content;
@@ -58,8 +67,10 @@ export function AskBar({
 	isAsking,
 	hasAskFailed,
 	resumedQuestion,
+	getRequestBody,
 	onAsk,
 	onEnd,
+	onChatChange,
 	children,
 }: {
 	placeholder: string;
@@ -68,9 +79,13 @@ export function AskBar({
 	hasAskFailed: boolean;
 	/** A question to reopen with its panel open as the bar mounts. */
 	resumedQuestion?: AskQuestion;
+	/** What the page adds to each message, read as it is sent. */
+	getRequestBody?: AgentRequestBodyGetter;
 	/** Creates the chat of a new question and returns its id. */
 	onAsk: (citations: CitationData[]) => Promise<string>;
 	onEnd?: () => void;
+	/** Told the chat of the open question, or null once there is none. */
+	onChatChange?: (chatId: string | null) => void;
 	/** Rendered within the agent of the question, to react to its answers. */
 	children?: ReactNode;
 }) {
@@ -83,13 +98,32 @@ export function AskBar({
 	const isFocusRequested = useRef(false);
 	const [highlightId, setHighlightId] = useState<number>();
 
+	const sendMessage = useEffectEvent((text: string) => {
+		const message: AskMessage = { text, citations: [], mentions: [] };
+		if (session.chatId) {
+			setSession((current) => ({ ...current, pendingMessage: message, isPanelOpen: true }));
+			return;
+		}
+		if (isAsking) {
+			return;
+		}
+		onAsk([]).then(
+			(chatId) => setSession((current) => ({ ...current, chatId, pendingMessage: message, isPanelOpen: true })),
+			() => undefined,
+		);
+	});
+
 	const cite = (selection: AskSelection) => setSession((current) => withCitation(current, toAskCitation(selection)));
 
 	useEffect(() => {
 		if (!request || request.id === requestIdAtMount.current) {
 			return;
 		}
-		const { chatId, selection } = request;
+		const { chatId, selection, message } = request;
+		if (message) {
+			sendMessage(message);
+			return;
+		}
 		if (chatId) {
 			setSession({ chatId, citations: [], isPanelOpen: true });
 		} else if (selection) {
@@ -97,6 +131,11 @@ export function AskBar({
 		}
 		isFocusRequested.current = true;
 	}, [request]);
+
+	useEffect(() => {
+		onChatChange?.(session.chatId);
+		return () => onChatChange?.(null);
+	}, [onChatChange, session.chatId]);
 
 	useEffect(() => {
 		if (!isFocusRequested.current || isInputHidden) {
@@ -157,7 +196,7 @@ export function AskBar({
 	return (
 		<ChatIdContext.Provider value={session.chatId}>
 			<SetChatInputCallbackProvider>
-				<AgentProvider disableNavigation>
+				<AgentProvider disableNavigation getRequestBody={getRequestBody}>
 					<PendingMessageSender
 						message={session.pendingMessage}
 						onSent={() => setSession((current) => ({ ...current, pendingMessage: undefined }))}
@@ -190,17 +229,45 @@ export function AskBar({
 }
 
 function FloatingBar({ isHidden, children }: { isHidden: boolean; children: ReactNode }) {
+	const barRef = useAskBarInset();
 	return (
 		<div
+			ref={barRef}
 			data-selection-ignore
 			className={cn(
-				'pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-4',
+				'pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center p-4',
 				isHidden && 'hidden',
 			)}
 		>
 			<div className='pointer-events-auto flex w-full max-w-2xl flex-col items-center gap-2'>{children}</div>
 		</div>
 	);
+}
+
+/**
+ * Publishes the height of the bar as `--ask-bar-inset` on its container, so the content beside it can scroll
+ * out from under the bar however tall its citations, input or status make it.
+ */
+function useAskBarInset() {
+	const barRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		const bar = barRef.current;
+		const container = bar?.parentElement;
+		if (!bar || !container) {
+			return;
+		}
+		const observer = new ResizeObserver(() => {
+			container.style.setProperty(ASK_BAR_INSET_PROPERTY, `${bar.offsetHeight}px`);
+		});
+		observer.observe(bar);
+		return () => {
+			observer.disconnect();
+			container.style.removeProperty(ASK_BAR_INSET_PROPERTY);
+		};
+	}, []);
+
+	return barRef;
 }
 
 /** Sends the first message once the new conversation is mounted. */
@@ -223,9 +290,8 @@ export function PendingMessageSender({ message, onSent }: { message?: SubmittedM
 
 /** The folded panel: the agent at work, then the answers ready to read, as a pill above the input. */
 function AskStatus({ onOpen, onClose }: { onOpen: () => void; onClose: () => void }) {
-	const messages = useAgentMessages();
 	const { isRunning } = useAgentContext();
-	const questionCount = countQuestions(messages);
+	const questionCount = useAgentMessagesSelector(countQuestions);
 	if (questionCount === 0) {
 		return null;
 	}
@@ -292,9 +358,9 @@ function SessionInput({
 /** A follow-up quotes the citations added since the last message, then the input starts without any. */
 function useSendWithCitations(onCitationsSent: () => void) {
 	const { queueOrSendMessage, setMentions } = useAgentContext();
-	return ({ text, citations, mentions }: AskMessage) => {
+	return ({ text, citations, mentions, images }: AskMessage) => {
 		setMentions(mentions);
-		void queueOrSendMessage({ text, citations: nonEmpty(citations) });
+		void queueOrSendMessage({ text, images, citations: nonEmpty(citations) });
 		onCitationsSent();
 	};
 }
@@ -457,22 +523,30 @@ export function AskInput({
 		citations,
 		onRemove: onRemoveCitation,
 	});
+	const attachmentUpload = useAttachmentUpload({
+		documentsEnabled: false,
+		documentsDisabledReason: DOCUMENTS_DISABLED_REASON,
+		maxDocumentSizeMb: 0,
+	});
 	const hasText = value.trim().length > 0;
+	const canSend =
+		(hasText || attachmentUpload.hasAttachments) && !attachmentUpload.isPreparing && !attachmentUpload.hasErrors;
 	const isMultiline = useIsPromptMultiline(formRef);
 	const openCitation = useOpenCitation();
 	const findCitation = useCallback((id: string) => citations.find((citation) => citation.id === id), [citations]);
 
 	const submit = (event?: FormEvent) => {
 		event?.preventDefault();
-		const text = value.trim();
-		if (!text || isSending) {
+		if (!canSend || isSending) {
 			return;
 		}
 		const mentions = toContextMentions(promptRef.current?.getMentions() ?? []);
-		Promise.resolve(onSubmit({ ...toMessageCitations(citations, text), mentions }))
+		const { images } = attachmentUpload.getPayload();
+		Promise.resolve(onSubmit({ ...toMessageCitations(citations, value.trim()), mentions, images }))
 			.then(() => {
 				promptRef.current?.clear();
 				setValue('');
+				attachmentUpload.clearAttachments();
 			})
 			.catch(() => undefined);
 	};
@@ -488,19 +562,39 @@ export function AskInput({
 		},
 		[promptRef, citationPills.options],
 	);
+	const chatId = useContext(ChatIdContext);
+	const selectFollowUp = useFollowUpNavigation({
+		chatId,
+		prompt: value,
+		enabled: fillsFromFollowUps,
+		onSelect: fill,
+	});
 
 	return (
 		<form
 			ref={formRef}
 			onSubmit={submit}
+			onKeyDown={selectFollowUp}
+			onPaste={(event) => attachmentUpload.handlePaste(event.nativeEvent)}
 			className={cn(
-				'relative flex w-full items-end gap-2 bg-background p-2 pl-3 shadow-lg',
-				citations.length > 0 || isMultiline ? 'rounded-2xl' : 'rounded-full',
+				'relative flex w-full flex-col bg-background p-2 pl-3 shadow-lg',
+				citations.length > 0 ||
+					isMultiline ||
+					attachmentUpload.attachments.length > 0 ||
+					!!attachmentUpload.rejection
+					? 'rounded-2xl'
+					: 'rounded-full',
 			)}
 		>
 			<ChatInputAnimatedBorder key={highlightId} isStatic isDrawnIn={highlightId !== highlightIdAtMount} />
 			{fillsFromFollowUps && <FollowUpFiller onFill={fill} />}
 			<CitationPillPreview containerRef={formRef} findCitation={findCitation} onOpen={openCitation} />
+			<ChatInputAttachmentPreview
+				attachments={attachmentUpload.attachments}
+				rejection={attachmentUpload.rejection}
+				compact
+				onRemove={attachmentUpload.removeAttachment}
+			/>
 			<div className='flex min-w-0 flex-1 items-end gap-2'>
 				<ChatPrompt
 					promptRef={promptRef}
@@ -512,6 +606,24 @@ export function AskInput({
 					onEnter={() => submit()}
 					onMentionDeleted={citationPills.handleMentionDeleted}
 				/>
+				<input
+					ref={attachmentUpload.fileInputRef}
+					type='file'
+					accept={IMAGE_ATTACHMENT_ACCEPT}
+					multiple
+					className='hidden'
+					onChange={attachmentUpload.handleFileInputChange}
+				/>
+				<Button
+					type='button'
+					variant='ghost'
+					size='icon-sm'
+					className='mb-0.75 shrink-0 rounded-full text-muted-foreground hover:text-foreground'
+					onClick={attachmentUpload.openFilePicker}
+					aria-label='Attach images'
+				>
+					<Paperclip />
+				</Button>
 				{isSending && onStop ? (
 					<Button
 						type='button'
@@ -526,8 +638,8 @@ export function AskInput({
 					<Button
 						type='submit'
 						size='icon-sm'
-						className={cn('mb-0.75 shrink-0 rounded-full', !hasText && 'opacity-50')}
-						disabled={!hasText || isSending}
+						className={cn('mb-0.75 shrink-0 rounded-full', !canSend && 'opacity-50')}
+						disabled={!canSend || isSending}
 						aria-label='Send'
 					>
 						{isSending ? <Loader2 className='animate-spin' /> : <ArrowUp />}
@@ -535,7 +647,7 @@ export function AskInput({
 				)}
 			</div>
 			{error && (
-				<p role='alert' className='px-2 text-xs text-destructive'>
+				<p role='alert' className='px-2 pt-1 text-xs text-destructive'>
 					{error}
 				</p>
 			)}
@@ -554,7 +666,7 @@ function withCitation(session: AskSession, incoming: CitationData): AskSession {
 	if (isDuplicate || session.citations.length >= MAX_CITATIONS_PER_MESSAGE) {
 		return session;
 	}
-	return { ...session, citations: [...session.citations, { ...citation, id: crypto.randomUUID() }] };
+	return { ...session, citations: [...session.citations, { ...citation, id: randomUUID() }] };
 }
 
 function withoutCitations(citations: PendingCitation[], removed: PendingCitation[]): PendingCitation[] {

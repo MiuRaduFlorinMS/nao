@@ -32,6 +32,7 @@ import type {
 	ThinkingDisplay,
 } from '../types/llm';
 import { withProgressUpdates } from './anthropic-progress-updates';
+import { toDatabricksServingSettings } from './databricks';
 import {
 	DEFAULT_TEMPERATURE_MAX,
 	EFFORT_OPTIONS,
@@ -39,6 +40,7 @@ import {
 	EFFORT_TO_BEDROCK,
 	EFFORT_TO_GEMINI_LEVEL,
 	EFFORT_TO_OPENAI,
+	findKnownModel,
 	getModelCapabilities,
 	isAnthropicApiModel,
 	OPENAI_COMPATIBLE_BASE_URLS,
@@ -61,10 +63,12 @@ export {
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 /** Bun's fetch aborts after 5 minutes without data, which cuts off long silent model calls on large contexts. */
-const fetchWithoutIdleTimeout = ((input, init) => {
-	const bunInit: RequestInit & { timeout: boolean } = { ...init, timeout: false };
-	return fetch(input, bunInit);
-}) as typeof fetch;
+function withoutIdleTimeout(baseFetch: typeof fetch = fetch): typeof fetch {
+	return ((input, init) => {
+		const bunInit: RequestInit & { timeout: boolean } = { ...init, timeout: false };
+		return baseFetch(input, bunInit);
+	}) as typeof fetch;
+}
 
 export const CACHE_1H = { type: 'ephemeral', ttl: '1h' } as const;
 export const CACHE_5M = { type: 'ephemeral' } as const;
@@ -72,13 +76,16 @@ export const CACHE_5M = { type: 'ephemeral' } as const;
 export const LLM_PROVIDERS: LlmProvidersType = {
 	nao: {
 		...PROVIDER_META.nao,
-		create: (settings, modelId) => createOpenAI({ ...settings, fetch: fetchWithoutIdleTimeout }).responses(modelId),
+		create: (settings, modelId) =>
+			createOpenAI({ ...settings, fetch: withoutIdleTimeout(settings.fetch) }).responses(modelId),
 		defaultOptions: { store: false, truncation: 'auto', reasoningSummary: 'auto' },
 	},
 	anthropic: {
 		...PROVIDER_META.anthropic,
 		create: (settings, modelId) =>
-			withProgressUpdates(createAnthropic({ ...settings, fetch: fetchWithoutIdleTimeout }).chat(modelId)),
+			withProgressUpdates(
+				createAnthropic({ ...settings, fetch: withoutIdleTimeout(settings.fetch) }).chat(modelId),
+			),
 		defaultOptions: {
 			disableParallelToolUse: false,
 			contextManagement: { edits: [TOOL_RESULT_CLEARING_EDIT] },
@@ -86,21 +93,24 @@ export const LLM_PROVIDERS: LlmProvidersType = {
 	},
 	openai: {
 		...PROVIDER_META.openai,
-		create: (settings, modelId) => createOpenAI({ ...settings, fetch: fetchWithoutIdleTimeout }).responses(modelId),
+		create: (settings, modelId) =>
+			createOpenAI({ ...settings, fetch: withoutIdleTimeout(settings.fetch) }).responses(modelId),
 		defaultOptions: { store: false, truncation: 'auto', reasoningSummary: 'auto' },
 	},
 	google: {
 		...PROVIDER_META.google,
 		create: (settings, modelId) =>
-			createGoogleGenerativeAI({ ...settings, fetch: fetchWithoutIdleTimeout }).chat(modelId),
+			createGoogleGenerativeAI({ ...settings, fetch: withoutIdleTimeout(settings.fetch) }).chat(modelId),
 	},
 	mistral: {
 		...PROVIDER_META.mistral,
-		create: (settings, modelId) => createMistral({ ...settings, fetch: fetchWithoutIdleTimeout }).chat(modelId),
+		create: (settings, modelId) =>
+			createMistral({ ...settings, fetch: withoutIdleTimeout(settings.fetch) }).chat(modelId),
 	},
 	openrouter: {
 		...PROVIDER_META.openrouter,
-		create: (settings, modelId) => createOpenRouter({ ...settings, fetch: fetchWithoutIdleTimeout }).chat(modelId),
+		create: (settings, modelId) =>
+			createOpenRouter({ ...settings, fetch: withoutIdleTimeout(settings.fetch) }).chat(modelId),
 	},
 	ollama: {
 		...PROVIDER_META.ollama,
@@ -140,7 +150,7 @@ export const LLM_PROVIDERS: LlmProvidersType = {
 				};
 			}
 
-			return createAmazonBedrock({ ...config, fetch: fetchWithoutIdleTimeout }).languageModel(resolvedModelId);
+			return createAmazonBedrock({ ...config, fetch: withoutIdleTimeout() }).languageModel(resolvedModelId);
 		},
 	},
 	vertex: {
@@ -151,16 +161,11 @@ export const LLM_PROVIDERS: LlmProvidersType = {
 			const location = creds?.location || process.env.GOOGLE_VERTEX_LOCATION || 'global';
 
 			const googleAuthOptions = buildVertexAuthOptions(creds);
-			const config = {
-				project,
-				location,
-				baseURL: settings.baseURL,
-				googleAuthOptions,
-				fetch: fetchWithoutIdleTimeout,
-			};
+			const vertexFetch = withoutIdleTimeout(settings.fetch);
+			const config = { project, location, baseURL: settings.baseURL, fetch: vertexFetch, googleAuthOptions };
 
 			if (modelId.startsWith('claude-')) {
-				return createVertexAnthropic({ ...config, fetch: fetchWithUnforcedToolChoice })(modelId);
+				return createVertexAnthropic({ ...config, fetch: withUnforcedToolChoice(vertexFetch) })(modelId);
 			}
 			return createVertex(config)(modelId);
 		},
@@ -176,13 +181,18 @@ export const LLM_PROVIDERS: LlmProvidersType = {
 
 			return createAzure({
 				apiKey: settings.apiKey,
-				fetch: fetchWithoutIdleTimeout,
+				fetch: withoutIdleTimeout(settings.fetch),
 				...(settings.baseURL ? { baseURL: settings.baseURL } : resourceName ? { resourceName } : {}),
 				...(apiVersion && { apiVersion }),
 				...(useDeploymentBasedUrls && { useDeploymentBasedUrls }),
 			})(modelId);
 		},
 		defaultOptions: { store: false, reasoningSummary: 'auto' },
+	},
+	databricks: {
+		...PROVIDER_META.databricks,
+		create: (settings, modelId) =>
+			createCompatibleModel('databricks', toDatabricksServingSettings(settings), modelId),
 	},
 	qwen: {
 		...PROVIDER_META.qwen,
@@ -228,9 +238,9 @@ function createCompatibleModel(provider: LlmProvider, settings: ProviderSettings
 		name: provider,
 		baseURL,
 		apiKey: settings.apiKey,
+		fetch: withoutIdleTimeout(settings.fetch),
 		includeUsage: true,
 		supportsStructuredOutputs: true,
-		fetch: fetchWithoutIdleTimeout,
 	}).chatModel(modelId);
 }
 
@@ -337,16 +347,62 @@ export function createProviderModel(
 }
 
 export function getContextWindow(provider: LlmProvider, modelId: string): number {
-	const models = LLM_PROVIDERS[providerKind(provider)].models;
-	return models.find((m) => m.id === modelId)?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+	return findKnownModel(provider, modelId)?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 }
 
 function resolveDefaultOptions(provider: LlmProvider, modelId: string, defaultOptions: object): object {
-	if (getModelCapabilities(provider, modelId)?.thinking !== 'none') {
-		return defaultOptions;
+	const extendedCache = supportsOpenAiExtendedPromptCache(provider, modelId)
+		? { promptCacheRetention: '24h' as const }
+		: {};
+	if (getModelCapabilities(provider, modelId)?.thinking === 'none') {
+		const { reasoningSummary: _reasoningSummary, ...sampling } = defaultOptions as { reasoningSummary?: unknown };
+		return { ...sampling, ...extendedCache };
 	}
-	const { reasoningSummary: _reasoningSummary, ...sampling } = defaultOptions as { reasoningSummary?: unknown };
-	return sampling;
+	return isListedOpenAiReasoningModel(provider, modelId)
+		? { ...defaultOptions, ...extendedCache, forceReasoning: true }
+		: { ...defaultOptions, ...extendedCache };
+}
+
+/**
+ * Only nao-managed keys keep prompts for 24h: an organization's own OpenAI key may be under zero data retention.
+ * GPT-5.6 and later replace `prompt_cache_retention` with `prompt_cache_options.ttl`, which the SDK cannot send yet.
+ */
+function supportsOpenAiExtendedPromptCache(provider: LlmProvider, modelId: string): boolean {
+	if (providerKind(provider) !== 'nao') {
+		return false;
+	}
+	const normalized = modelId.toLowerCase();
+	if (normalized.includes('mini') || normalized.includes('nano')) {
+		return false;
+	}
+	return /(?:^|[/-])gpt-(?:4\.1|5(?:\.[0-5])?)(?:$|-)/.test(normalized);
+}
+
+const MAX_PROMPT_CACHE_KEY_LENGTH = 64;
+
+export function withPromptCacheKey(
+	providerOptions: ProviderOptionsMap,
+	provider: LlmProvider,
+	promptCacheKey: string,
+): ProviderOptionsMap {
+	const kind = providerKind(provider);
+	if (kind !== 'openai' && kind !== 'nao') {
+		return providerOptions;
+	}
+	return {
+		...providerOptions,
+		openai: {
+			...providerOptions.openai,
+			promptCacheKey: promptCacheKey.slice(0, MAX_PROMPT_CACHE_KEY_LENGTH),
+		},
+	};
+}
+
+/** The OpenAI SDK spots reasoning models by id prefix and drops every reasoning option on ids it does not know, such as `gpt-6-sol`. */
+function isListedOpenAiReasoningModel(provider: LlmProvider, modelId: string): boolean {
+	const kind = providerKind(provider);
+	const thinking = findKnownModel(provider, modelId)?.capabilities?.thinking;
+	return (kind === 'nao' || kind === 'openai') && thinking !== undefined && thinking !== 'none';
 }
 
 function resolveInferenceOptions(
@@ -534,6 +590,7 @@ function resolveThinking(
 			return resolveEffortThinking(effort, (e) => ({ reasoningEffort: e }));
 		case 'qwen':
 			return resolveQwenThinking(capabilities, settings);
+		case 'databricks':
 		case 'requesty':
 		case 'openaiCompatible':
 			// The SDK turns this into the `reasoning_effort` field of the OpenAI chat API.
@@ -703,13 +760,15 @@ function mergeProviderOverrides(
  * The newest Claude models reject a forced tool call, which the SDK sends for `toolChoice: 'required'` and, on
  * Vertex, for every structured output. Every Claude model accepts the same request with `auto`.
  */
-const fetchWithUnforcedToolChoice = ((input, init) => {
-	const body = JSON.parse(init?.body as string);
-	if (body.tool_choice?.type === 'any') {
-		body.tool_choice.type = 'auto';
-	}
-	return fetch(input, { ...init, body: JSON.stringify(body) });
-}) as typeof fetch;
+function withUnforcedToolChoice(baseFetch: typeof fetch = fetch): typeof fetch {
+	return ((input, init) => {
+		const body = JSON.parse(init?.body as string);
+		if (body.tool_choice?.type === 'any') {
+			body.tool_choice.type = 'auto';
+		}
+		return baseFetch(input, { ...init, body: JSON.stringify(body) });
+	}) as typeof fetch;
+}
 
 function getProviderModelConfig<P extends LlmProviderKind>(provider: P, modelId: string): ProviderConfigMap[P] {
 	const model = LLM_PROVIDERS[provider].models.find((m) => m.id === modelId);

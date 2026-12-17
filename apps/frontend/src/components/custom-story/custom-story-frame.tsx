@@ -3,18 +3,23 @@ import {
 	EMPTY_STORY_STATE_SNAPSHOT,
 	isFromStoryChannel,
 	isStoryFrameMessage,
+	isStoryLinkUrl,
 	STORY_CONNECT_MESSAGE,
 	STORY_FORWARDED_KEYS,
 	STORY_RUNTIME_PATH,
 } from '@nao/shared/story-app';
+import { hasStoryQueryInputs, storyQueryRequestKey, storySqlRequestKey } from '@nao/shared/story-query-inputs';
+import { randomUUID } from '@nao/shared/utils';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { hasStoryQueryInputs, storyQueryRequestKey, storySqlRequestKey } from '@nao/shared/story-query-inputs';
+import { RememberStateHeader } from './remember-state-header';
 import {
 	fetchChartPluginSource,
+	fetchMapBoundary,
+	fetchStoryImage,
+	modelsOptions,
 	narrativesOptions,
 	queryDataOptions,
-	modelsOptions,
 	querySqlOptions,
 	runStoryModel,
 	runStorySql,
@@ -22,13 +27,11 @@ import {
 } from './story-data-options';
 import { buildStoryFrameDocument } from './story-frame-document';
 import { rememberRequestAnswer } from './story-request-answers';
-import { RememberStateHeader } from './remember-state-header';
 import { useStoryStateRecorder } from './use-story-state-recorder';
-import type { StoryModelRequest } from '@nao/shared/story-models';
-import type { StoryQueryInputs } from '@nao/shared/story-query-inputs';
 import type {
 	StoryApp,
 	StoryBlockEditPayload,
+	StoryChartSettingsSave,
 	StoryElementCitation,
 	StoryFrameMessage,
 	StoryHostMessage,
@@ -36,14 +39,16 @@ import type {
 	StoryStateSnapshot,
 	StoryTableFormatEditRequest,
 } from '@nao/shared/story-app';
+import type { StoryModelRequest } from '@nao/shared/story-models';
+import type { StoryQueryInputs } from '@nao/shared/story-query-inputs';
 import type { StoryTheme } from '@nao/shared/story-theme';
 
 import type { CustomStoryDataSource } from './story-data-options';
 import type { StoryRuntimeLocation } from './story-frame-document';
 import { useDateFormat } from '@/hooks/use-date-format';
 import { useSession } from '@/lib/auth-client';
-import { readBlockAsk, readStoryElementAsk } from '@/lib/story-element-ask';
 import { getAppWideShortcuts, isTypingTarget } from '@/lib/keyboard-shortcuts';
+import { readBlockAsk, readStoryElementAsk } from '@/lib/story-element-ask';
 import { downloadCsv, downloadXlsx, tableToCsv, tableToTsv } from '@/lib/table-export';
 import { cn } from '@/lib/utils';
 import { isStoryRequestFresh, useStoryHighlightRequest } from '@/stores/story-highlight';
@@ -51,6 +56,7 @@ import { isStoryRequestFresh, useStoryHighlightRequest } from '@/stores/story-hi
 export interface CustomStoryRuntimeError {
 	message: string;
 	stack?: string;
+	source?: 'runtime' | 'console';
 }
 
 const MAX_EXPORT_FILENAME_LENGTH = 100;
@@ -63,6 +69,8 @@ interface CustomStoryFrameProps {
 	editable?: boolean;
 	onEditBlock?: (request: StoryBlockEditPayload) => void;
 	onEditTableFormat?: (request: StoryTableFormatEditRequest) => void;
+	/** Publishes a version with the new `settings` of a chart plugin's block. */
+	onSaveChartSettings?: (request: StoryChartSettingsSave) => Promise<void>;
 	onAsk?: (citation: StoryElementCitation) => void;
 	isSelectingElements?: boolean;
 	onReady?: () => void;
@@ -70,6 +78,8 @@ interface CustomStoryFrameProps {
 	stateControls?: StoryStateControls;
 	/** Offered on a story that saves no state yet, to have the agent add it. */
 	onRememberState?: () => void;
+	/** Unsaved file previews must not write the published story's shared state. */
+	persistState?: boolean;
 	className?: string;
 }
 
@@ -80,10 +90,15 @@ export interface StoryStateControls {
 
 /**
  * Story SQL and filtered reruns read rows with the viewer's own access, which other viewers may not have: once a
- * story has read some, it can no longer write the state every viewer reads.
+ * story has read some, it can no longer write the state or the chart settings every viewer reads.
  */
 const SHARED_STATE_AFTER_VIEWER_ROWS_MESSAGE =
 	'This story read data with your own access, so it cannot change the state other viewers see until it is reloaded.';
+
+const CHART_SETTINGS_AFTER_VIEWER_ROWS_MESSAGE =
+	'This story read data with your own access, so it cannot save chart settings other viewers see until it is reloaded.';
+
+const CHART_SETTINGS_READONLY_MESSAGE = 'This story cannot be changed from here.';
 
 const NAVIGATED_AWAY_MESSAGE = 'The story tried to navigate away from its frame and was stopped.';
 
@@ -95,12 +110,14 @@ export function CustomStoryFrame({
 	editable = false,
 	onEditBlock,
 	onEditTableFormat,
+	onSaveChartSettings,
 	onAsk,
 	isSelectingElements = false,
 	onReady,
 	onError,
 	stateControls,
 	onRememberState,
+	persistState = true,
 	className,
 }: CustomStoryFrameProps) {
 	const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -254,6 +271,54 @@ export function CustomStoryFrame({
 		[dataSource, queryClient, reply],
 	);
 
+	const answerChartSettingsSave = useCallback(
+		async (requestId: string, request: StoryChartSettingsSave) => {
+			if (!editable || !onSaveChartSettings) {
+				reply({ type: 'nao-story:chart-settings-error', requestId, message: CHART_SETTINGS_READONLY_MESSAGE });
+				return;
+			}
+			if (hasReadViewerRowsRef.current) {
+				reply({
+					type: 'nao-story:chart-settings-error',
+					requestId,
+					message: CHART_SETTINGS_AFTER_VIEWER_ROWS_MESSAGE,
+				});
+				return;
+			}
+			try {
+				await onSaveChartSettings(request);
+				reply({ type: 'nao-story:chart-settings-saved', requestId });
+			} catch (error) {
+				reply({ type: 'nao-story:chart-settings-error', requestId, message: describeError(error) });
+			}
+		},
+		[editable, onSaveChartSettings, reply],
+	);
+
+	const answerMapBoundary = useCallback(
+		async (requestId: string, key: string) => {
+			try {
+				const boundary = await fetchMapBoundary(queryClient, dataSource, key);
+				reply({ type: 'nao-story:map-boundary-result', requestId, boundary });
+			} catch (error) {
+				reply({ type: 'nao-story:map-boundary-error', requestId, message: describeError(error) });
+			}
+		},
+		[dataSource, queryClient, reply],
+	);
+
+	const answerImage = useCallback(
+		async (requestId: string, src: string) => {
+			try {
+				const dataUri = await fetchStoryImage(queryClient, dataSource, src);
+				reply({ type: 'nao-story:image-result', requestId, dataUri });
+			} catch (error) {
+				reply({ type: 'nao-story:image-error', requestId, message: describeError(error) });
+			}
+		},
+		[dataSource, queryClient, reply],
+	);
+
 	const answerNarratives = useCallback(
 		async (requestId: string) => {
 			const narratives = await queryClient.fetchQuery(narrativesOptions(dataSource)).catch(() => ({}));
@@ -311,7 +376,7 @@ export function CustomStoryFrame({
 					void answerNarratives(message.requestId);
 					break;
 				case 'nao-story:error':
-					onError?.({ message: message.message, stack: message.stack });
+					onError?.({ message: message.message, stack: message.stack, source: message.source });
 					break;
 				case 'nao-story:copy-table':
 					if (isUserGesture()) {
@@ -344,6 +409,12 @@ export function CustomStoryFrame({
 						});
 					}
 					break;
+				case 'nao-story:save-chart-settings':
+					void answerChartSettingsSave(message.requestId, {
+						block: message.block,
+						settings: message.settings,
+					});
+					break;
 				case 'nao-story:ask-block': {
 					const ask = editable ? readBlockAsk(message.block) : null;
 					if (ask) {
@@ -364,7 +435,16 @@ export function CustomStoryFrame({
 				case 'nao-story:chart-plugin':
 					void answerChartPlugin(message.requestId, message.chartType);
 					break;
+				case 'nao-story:map-boundary':
+					void answerMapBoundary(message.requestId, message.key);
+					break;
+				case 'nao-story:image':
+					void answerImage(message.requestId, message.src);
+					break;
 				case 'nao-story:set-state':
+					if (!persistState) {
+						break;
+					}
 					if (message.shared === true && hasReadViewerRowsRef.current) {
 						onError?.({ message: SHARED_STATE_AFTER_VIEWER_ROWS_MESSAGE });
 						break;
@@ -373,6 +453,11 @@ export function CustomStoryFrame({
 					break;
 				case 'nao-story:keydown':
 					replayKeydown(document, message);
+					break;
+				case 'nao-story:open-url':
+					if (isUserGesture() && isStoryLinkUrl(message.url)) {
+						window.open(message.url, '_blank', 'noopener,noreferrer');
+					}
 					break;
 			}
 		};
@@ -383,6 +468,9 @@ export function CustomStoryFrame({
 		return () => window.removeEventListener('message', handleMessage);
 	}, [
 		answerChartPlugin,
+		answerChartSettingsSave,
+		answerMapBoundary,
+		answerImage,
 		answerModel,
 		answerModels,
 		answerNarratives,
@@ -400,6 +488,7 @@ export function CustomStoryFrame({
 		onEditTableFormat,
 		onError,
 		onReady,
+		persistState,
 		recordStateChange,
 		reply,
 	]);
@@ -505,7 +594,7 @@ function useStoryFrameDocument(
 	useEffect(() => {
 		let cancelled = false;
 		setFrameDocument(null);
-		const channel = crypto.randomUUID();
+		const channel = randomUUID();
 		const bootTheme = readTheme();
 		loadState()
 			.then((state) =>
