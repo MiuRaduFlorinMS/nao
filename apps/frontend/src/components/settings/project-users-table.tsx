@@ -6,7 +6,7 @@ import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { MemberStatus, UserRole } from '@nao/shared/types';
 
-import type { TeamMember } from '@/components/settings/team';
+import type { AddMembersRequest, TeamMember } from '@/components/settings/team';
 import type { ProjectUserFilters } from '@/lib/project-user-filters';
 import type { UserSectionsPagination } from '@/hooks/use-paginated-user-sections';
 import type { UserGroupToken } from '@/components/settings/user-group-token-field';
@@ -17,6 +17,8 @@ import {
 	RemoveMemberDialog,
 } from '@/components/settings/team';
 import { ProjectUsersToolbar } from '@/components/settings/project-users-toolbar';
+import { TransferAutomationsDialog } from '@/components/settings/transfer-automations-dialog';
+import { TransferStoriesDialog } from '@/components/settings/transfer-stories-dialog';
 import { invalidateUserGroupQueries } from '@/components/settings/user-group-editor';
 import { UserGroupTokenField } from '@/components/settings/user-group-token-field';
 import { Badge } from '@/components/ui/badge';
@@ -53,6 +55,7 @@ export interface ProjectUser {
 	role: UserRole;
 	status: MemberStatus;
 	source: ProjectAccessSource;
+	hasPassword: boolean;
 }
 
 export interface AssignableUserGroup {
@@ -63,6 +66,8 @@ export interface AssignableUserGroup {
 
 interface ProjectMemberActions {
 	onEdit: (user: ProjectUser) => void;
+	onTransferStories: (user: ProjectUser) => void;
+	onTransferAutomations?: (user: ProjectUser) => void;
 	onRemove: (user: ProjectUser) => void;
 	onResetPassword?: (user: ProjectUser) => void;
 }
@@ -71,6 +76,7 @@ interface GroupAccess {
 	groups: AssignableUserGroup[];
 	membershipKeys: Set<string>;
 	ssoMembershipKeys: Set<string>;
+	groupsReadOnly?: boolean;
 }
 
 interface BulkMembershipChange {
@@ -89,7 +95,7 @@ interface UserSelection {
 interface UserAccessManagement {
 	groupAccess: GroupAccess;
 	memberActions: ProjectMemberActions;
-	selection: UserSelection;
+	selection?: UserSelection;
 	onOpenUser: (userId: string) => void;
 }
 
@@ -158,15 +164,19 @@ function ManagedProjectUsersTable({
 	groups,
 	membershipKeys,
 	ssoMembershipKeys,
+	groupsReadOnly = false,
 	onOpenUser,
 }: ManagedProjectUsersTableProps) {
 	const { data: session } = useSession();
 	const queryClient = useQueryClient();
 	const isCloud = useIsCloud();
+	const config = useQuery(trpc.system.getPublicConfig.queryOptions());
 
 	const [isAddOpen, setIsAddOpen] = useState(false);
 	const [editMember, setEditMember] = useState<ProjectUser | null>(null);
 	const [removeMember, setRemoveMember] = useState<ProjectUser | null>(null);
+	const [transferStoriesMember, setTransferStoriesMember] = useState<ProjectUser | null>(null);
+	const [transferAutomationsMember, setTransferAutomationsMember] = useState<ProjectUser | null>(null);
 	const [resetPasswordMember, setResetPasswordMember] = useState<ProjectUser | null>(null);
 	const [resetPasswordError, setResetPasswordError] = useState('');
 	const [credentials, setCredentials] = useState<{ email: string; password: string } | null>(null);
@@ -201,24 +211,10 @@ function ManagedProjectUsersTable({
 		]);
 	};
 
-	const handleAdd = async (data: { email: string; name?: string; groupIds?: string[] }) => {
-		try {
-			const result = await addUser.mutateAsync({
-				email: data.email,
-				name: data.name,
-				groupIds: data.groupIds ?? [],
-			});
-			await invalidateMembers();
-			if (result.password) {
-				setCredentials({ email: data.email, password: result.password });
-			}
-			return {};
-		} catch (err: any) {
-			if (err.message === 'USER_DOES_NOT_EXIST') {
-				return { needsName: true };
-			}
-			throw err;
-		}
+	const handleAdd = async ({ members, groupIds }: AddMembersRequest) => {
+		const outcomes = await addUser.mutateAsync({ members, groupIds: groupIds ?? [] });
+		await invalidateMembers();
+		return outcomes;
 	};
 
 	const handleEdit = async (data: { userId: string; name?: string; newRole?: UserRole }) => {
@@ -273,13 +269,15 @@ function ManagedProjectUsersTable({
 	};
 
 	const management: UserAccessManagement = {
-		groupAccess: { groups, membershipKeys, ssoMembershipKeys },
+		groupAccess: { groups, membershipKeys, ssoMembershipKeys, groupsReadOnly },
 		memberActions: {
 			onEdit: setEditMember,
+			onTransferStories: setTransferStoriesMember,
+			onTransferAutomations: config.data?.betaAutomationsEnabled ? setTransferAutomationsMember : undefined,
 			onRemove: setRemoveMember,
 			onResetPassword: isCloud ? undefined : setResetPasswordMember,
 		},
-		selection,
+		selection: groupsReadOnly ? undefined : selection,
 		onOpenUser,
 	};
 
@@ -328,9 +326,9 @@ function ManagedProjectUsersTable({
 			<AddMemberDialog
 				open={isAddOpen}
 				onOpenChange={setIsAddOpen}
-				title='Add User to Project'
+				title='Add Users to Project'
 				onSubmit={handleAdd}
-				groupOptions={groups}
+				groupOptions={groupsReadOnly ? undefined : groups}
 			/>
 
 			<EditMemberDialog
@@ -349,6 +347,16 @@ function ManagedProjectUsersTable({
 				memberName={removeMember?.name ?? ''}
 				description='Are you sure you want to remove this user from the project?'
 				onConfirm={handleRemove}
+			/>
+
+			<TransferStoriesDialog
+				member={transferStoriesMember}
+				onOpenChange={(open) => !open && setTransferStoriesMember(null)}
+			/>
+
+			<TransferAutomationsDialog
+				member={transferAutomationsMember}
+				onOpenChange={(open) => !open && setTransferAutomationsMember(null)}
 			/>
 
 			<ConfirmationDialog
@@ -466,7 +474,7 @@ function UserAccessTableContent({
 	emptyMessage: string;
 }) {
 	const hasUsers = projectUsers.length > 0 || organizationUsers.length > 0;
-	const columnCount = management ? 5 : 2;
+	const columnCount = management ? (management.selection ? 5 : 4) : 2;
 
 	return (
 		<div className='overflow-x-auto'>
@@ -475,9 +483,11 @@ function UserAccessTableContent({
 					<TableRow className='hover:bg-transparent [&_th]:h-10 [&_th]:text-xs [&_th]:text-muted-foreground'>
 						{management ? (
 							<>
-								<TableHead className='w-10 [&>[role=checkbox]]:translate-y-0'>
-									<SelectAllUsersCheckbox selection={management.selection} />
-								</TableHead>
+								{management.selection && (
+									<TableHead className='w-10 [&>[role=checkbox]]:translate-y-0'>
+										<SelectAllUsersCheckbox selection={management.selection} />
+									</TableHead>
+								)}
 								<TableHead className='w-[32%]'>User</TableHead>
 								<TableHead className='w-1/5'>Role</TableHead>
 								<TableHead className='w-[38%]'>Groups</TableHead>
@@ -516,6 +526,7 @@ function UserAccessTableContent({
 							columnCount={columnCount}
 							currentUserId={currentUserId}
 							management={management}
+							showMemberActions
 						/>
 					)}
 				</TableBody>
@@ -582,7 +593,7 @@ function ManagedUserAccessRow({
 	showMemberActions: boolean;
 }) {
 	const { groupAccess, memberActions, selection, onOpenUser } = management;
-	const isSelected = selection.selectedUserIds.has(user.id);
+	const isSelected = selection?.selectedUserIds.has(user.id) ?? false;
 
 	return (
 		<TableRow
@@ -590,13 +601,15 @@ function ManagedUserAccessRow({
 			data-state={isSelected ? 'selected' : undefined}
 			onClick={() => onOpenUser(user.id)}
 		>
-			<TableCell className='[&>[role=checkbox]]:translate-y-0' onClick={(event) => event.stopPropagation()}>
-				<Checkbox
-					checked={isSelected}
-					onCheckedChange={(checked) => selection.onToggleUser(user.id, checked === true)}
-					aria-label={`Select ${user.name}`}
-				/>
-			</TableCell>
+			{selection && (
+				<TableCell className='[&>[role=checkbox]]:translate-y-0' onClick={(event) => event.stopPropagation()}>
+					<Checkbox
+						checked={isSelected}
+						onCheckedChange={(checked) => selection.onToggleUser(user.id, checked === true)}
+						aria-label={`Select ${user.name}`}
+					/>
+				</TableCell>
+			)}
 			<TableCell className='min-w-0 overflow-hidden'>
 				<UserIdentity
 					user={user}
@@ -664,8 +677,10 @@ function UserIdentity({ user, isCurrentUser, name }: { user: ProjectUser; isCurr
 	);
 }
 
+/** Organisation members are managed from the organisation, so here they only get their content handed over. */
 function MemberRowActions({ user, actions }: { user: ProjectUser; actions: ProjectMemberActions }) {
-	const { onEdit, onRemove, onResetPassword } = actions;
+	const { onEdit, onTransferStories, onTransferAutomations, onRemove, onResetPassword } = actions;
+	const isProjectMember = user.source !== 'organization';
 
 	return (
 		<DropdownMenu>
@@ -681,13 +696,21 @@ function MemberRowActions({ user, actions }: { user: ProjectUser; actions: Proje
 			</DropdownMenuTrigger>
 			<DropdownMenuContent align='end' onClick={(event) => event.stopPropagation()}>
 				<DropdownMenuGroup>
-					<DropdownMenuItem onSelect={() => onEdit(user)}>Edit user</DropdownMenuItem>
-					{onResetPassword && (
+					{isProjectMember && <DropdownMenuItem onSelect={() => onEdit(user)}>Edit user</DropdownMenuItem>}
+					{isProjectMember && user.hasPassword && onResetPassword && (
 						<DropdownMenuItem onSelect={() => onResetPassword(user)}>Reset password</DropdownMenuItem>
 					)}
-					<DropdownMenuItem className='text-destructive' onSelect={() => onRemove(user)}>
-						Remove
-					</DropdownMenuItem>
+					<DropdownMenuItem onSelect={() => onTransferStories(user)}>Transfer stories</DropdownMenuItem>
+					{onTransferAutomations && (
+						<DropdownMenuItem onSelect={() => onTransferAutomations(user)}>
+							Transfer automations
+						</DropdownMenuItem>
+					)}
+					{isProjectMember && (
+						<DropdownMenuItem className='text-destructive' onSelect={() => onRemove(user)}>
+							Remove
+						</DropdownMenuItem>
+					)}
 				</DropdownMenuGroup>
 			</DropdownMenuContent>
 		</DropdownMenu>
@@ -695,7 +718,7 @@ function MemberRowActions({ user, actions }: { user: ProjectUser; actions: Proje
 }
 
 function UserGroupsCell({ user, groupAccess }: { user: ProjectUser; groupAccess: GroupAccess }) {
-	const { groups, membershipKeys, ssoMembershipKeys } = groupAccess;
+	const { groups, membershipKeys, ssoMembershipKeys, groupsReadOnly = false } = groupAccess;
 	const queryClient = useQueryClient();
 	const setMembership = useMutation(
 		trpc.userGroup.setMembership.mutationOptions({
@@ -707,9 +730,11 @@ function UserGroupsCell({ user, groupAccess }: { user: ProjectUser; groupAccess:
 	};
 	const tokens = groups
 		.filter((group) => group.isDefault || membershipKeys.has(`${group.id}:${user.id}`))
-		.map((group) => toGroupToken(group, ssoMembershipKeys.has(`${group.id}:${user.id}`), setGroupMembership));
+		.map((group) =>
+			toGroupToken(group, ssoMembershipKeys.has(`${group.id}:${user.id}`), groupsReadOnly, setGroupMembership),
+		);
 	const selectedGroupLabel = tokens.length > 0 ? tokens.map((token) => token.name).join(', ') : 'No groups';
-	const hasGroupsToAdd = tokens.length < groups.length;
+	const hasGroupsToAdd = !groupsReadOnly && tokens.length < groups.length;
 
 	return (
 		<UserGroupTokenField
@@ -730,7 +755,7 @@ function UserGroupsCell({ user, groupAccess }: { user: ProjectUser; groupAccess:
 						<DropdownMenuCheckboxItem
 							key={group.id}
 							checked={group.isDefault || membershipKeys.has(membershipKey)}
-							disabled={group.isDefault || isManagedBySso || setMembership.isPending}
+							disabled={group.isDefault || isManagedBySso || groupsReadOnly || setMembership.isPending}
 							aria-label={isManagedBySso ? `${group.name}, managed by SSO` : group.name}
 							onSelect={(event) => event.preventDefault()}
 							onCheckedChange={(checked) => setGroupMembership(group.id, checked === true)}
@@ -752,6 +777,7 @@ function UserGroupsCell({ user, groupAccess }: { user: ProjectUser; groupAccess:
 function toGroupToken(
 	group: AssignableUserGroup,
 	isManagedBySso: boolean,
+	groupsReadOnly: boolean,
 	setGroupMembership: (groupId: string, isMember: boolean) => void,
 ): UserGroupToken {
 	if (group.isDefault) {
@@ -759,6 +785,9 @@ function toGroupToken(
 	}
 	if (isManagedBySso) {
 		return { key: group.id, name: group.name, title: 'Managed by SSO' };
+	}
+	if (groupsReadOnly) {
+		return { key: group.id, name: group.name, title: 'Managed by groups.yaml' };
 	}
 	return { key: group.id, name: group.name, onRemove: () => setGroupMembership(group.id, false) };
 }

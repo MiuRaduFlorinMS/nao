@@ -1,11 +1,12 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import { buildStoryExportDocument } from '@nao/shared/story-document';
-import { STORY_RUNTIME_PATH, STORY_STANDALONE_RUNTIME_FILE } from '@nao/shared/story-app';
+import { fitMapBoundariesInExport, STORY_RUNTIME_PATH, STORY_STANDALONE_RUNTIME_FILE } from '@nao/shared/story-app';
+import { findStoryImageSources, readEmbeddableStoryImages, storyAppCode } from '@nao/shared/story-image';
 import { readRequestAnswers } from './story-request-answers';
 import type { QueryClient } from '@tanstack/react-query';
 import type { DownloadFormat } from '@nao/shared/types';
-import type { StoryExportData, StoryQueryResult } from '@nao/shared/story-app';
+import type { StoryApp, StoryExportData, StoryMapBoundary, StoryQueryResult } from '@nao/shared/story-app';
 
 import type { CustomStoryContent } from '@/components/custom-story/custom-story-body';
 import type { CustomStoryDataSource } from '@/components/custom-story/story-data-options';
@@ -13,6 +14,8 @@ import type { StoryDownloadFile } from '@/components/story-download';
 import { useActiveStoryTheme } from '@/components/custom-story/custom-story-body';
 import {
 	fetchChartPluginSources,
+	fetchMapBoundary,
+	fetchStoryImageBatch,
 	narrativesOptions,
 	queryDataOptions,
 	stateOptions,
@@ -40,7 +43,14 @@ export function useCustomStoryDownload(
 			}
 			const [runtime, data] = await Promise.all([
 				loadStandaloneRuntime(),
-				fetchExportData(queryClient, dataSource, content.queryIds, viewerId),
+				fetchExportData(
+					queryClient,
+					dataSource,
+					content.app,
+					content.queryIds,
+					content.mapBoundaryKeys,
+					viewerId,
+				),
 			]);
 			const html = buildStoryExportDocument({
 				title: content.title,
@@ -73,10 +83,12 @@ function loadStandaloneRuntime(): Promise<string> {
 async function fetchExportData(
 	queryClient: QueryClient,
 	dataSource: CustomStoryDataSource,
+	app: StoryApp,
 	queryIds: string[],
+	mapBoundaryKeys: string[],
 	viewerId: string,
 ): Promise<StoryExportData> {
-	const [results, narratives, state, chartPlugins] = await Promise.all([
+	const [results, narratives, state, chartPlugins, mapBoundaries] = await Promise.all([
 		Promise.all(
 			queryIds.map((queryId) =>
 				queryClient.fetchQuery(queryDataOptions(dataSource, queryId)).then(
@@ -93,14 +105,48 @@ async function fetchExportData(
 		queryClient.fetchQuery(narrativesOptions(dataSource)).catch(() => ({})),
 		queryClient.fetchQuery(stateOptions(dataSource)).catch(() => undefined),
 		fetchChartPluginSources(queryClient, dataSource).catch(() => undefined),
+		fetchMapBoundaries(queryClient, dataSource, mapBoundaryKeys),
 	]);
+	const queries = Object.fromEntries(results.filter((entry) => entry !== null));
+	const requests = readRequestAnswers(viewerId, dataSource);
 	return {
-		queries: Object.fromEntries(results.filter((entry) => entry !== null)),
-		requests: readRequestAnswers(viewerId, dataSource),
+		queries,
+		requests,
 		narratives,
 		state,
 		chartPlugins,
+		mapBoundaries,
+		images: await fetchExportImages(queryClient, dataSource, app, { ...queries, ...requests }),
 	};
+}
+
+/** A set that fails to load or does not fit the download is left out: its map then shows an error offline. */
+async function fetchMapBoundaries(
+	queryClient: QueryClient,
+	dataSource: CustomStoryDataSource,
+	keys: string[],
+): Promise<Record<string, StoryMapBoundary>> {
+	const entries = await Promise.all(
+		keys.map((key) =>
+			fetchMapBoundary(queryClient, dataSource, key).then(
+				(boundary): [string, StoryMapBoundary] => [key, boundary],
+				() => null,
+			),
+		),
+	);
+	return fitMapBoundariesInExport(entries.filter((entry) => entry !== null));
+}
+
+/** The downloaded page cannot ask nao for images, so they are embedded. */
+function fetchExportImages(
+	queryClient: QueryClient,
+	dataSource: CustomStoryDataSource,
+	app: StoryApp,
+	queries: Record<string, StoryQueryResult>,
+): Promise<Record<string, string>> {
+	return readEmbeddableStoryImages(findStoryImageSources(storyAppCode(app), queries), (batch) =>
+		fetchStoryImageBatch(queryClient, dataSource, batch),
+	);
 }
 
 function isUnknownQueryError(error: unknown): boolean {

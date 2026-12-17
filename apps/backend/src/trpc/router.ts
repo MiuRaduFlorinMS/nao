@@ -1,3 +1,4 @@
+import { wrappedRoutes } from '../wrapped/wrapped.routes';
 import { accountRoutes } from './account.routes';
 import { analyticsEventRoutes } from './analytics-event.routes';
 import { apiKeyRoutes } from './api-key.routes';
@@ -14,6 +15,8 @@ import { citationRoutes } from './citation.routes';
 import { contextExplorerRoutes } from './context-explorer.routes';
 import { contextRecommendationRoutes } from './context-recommendation.routes';
 import { customStoryViewerRoutes } from './custom-story-viewer.routes';
+import { dbtChartsRoutes } from './dbt-charts.routes';
+import { decisionRoutes } from './decision.routes';
 import { embedRoutes } from './embed.routes';
 import { favoriteRoutes } from './favorite.routes';
 import { feedbackRoutes } from './feedback.routes';
@@ -33,9 +36,11 @@ import { onboardingRoutes } from './onboarding.routes';
 import { organizationRoutes } from './organization.routes';
 import { posthogRoutes } from './posthog.routes';
 import { projectRoutes } from './project.routes';
+import { projectSyncRoutes } from './project-sync.routes';
 import { sandboxSecretRoutes } from './sandbox-secret.routes';
 import { sharedChatRoutes } from './shared-chat.routes';
 import { sharedStoryRoutes } from './shared-story.routes';
+import { sidebarMenuRoutes } from './sidebar-menu.routes';
 import { skillRoutes } from './skill.routes';
 import { sqlRoutes } from './sql.routes';
 import { standaloneCustomStoryRoutes } from './standalone-custom-story.routes';
@@ -65,7 +70,9 @@ export const trpcRouter = router({
 	map: mapRoutes,
 	sql: sqlRoutes,
 	sharedChat: sharedChatRoutes,
+	sidebarMenu: sidebarMenuRoutes,
 	customStoryViewer: customStoryViewerRoutes,
+	dbtCharts: dbtChartsRoutes,
 	standaloneCustomStory: standaloneCustomStoryRoutes,
 	automation: automationRoutes,
 	monitoring: monitoringRoutes,
@@ -81,6 +88,7 @@ export const trpcRouter = router({
 	log: logRoutes,
 	posthog: posthogRoutes,
 	project: projectRoutes,
+	projectSync: projectSyncRoutes,
 	storage: storageRoutes,
 	storyShare: sharedStoryRoutes,
 	story: storyRoutes,
@@ -89,6 +97,7 @@ export const trpcRouter = router({
 	usage: usageRoutes,
 	user: userRoutes,
 	userGroup: userGroupRoutes,
+	wrapped: wrappedRoutes,
 	memory: memoryRoutes,
 	notification: notificationRoutes,
 	onboarding: onboardingRoutes,
@@ -105,6 +114,7 @@ export const trpcRouter = router({
 	skill: skillRoutes,
 	testRun: testRunRoutes,
 	transcribe: transcribeRoutes,
+	decision: decisionRoutes,
 });
 
 export type TrpcRouter = typeof trpcRouter;

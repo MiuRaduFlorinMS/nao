@@ -1,11 +1,24 @@
-import { ChartColumn, ChartLine, ChartPie, Code, Gauge, LayoutPanelTop, MapPin, Quote, Table } from 'lucide-react';
 import { CITATION_MENTION_TRIGGER } from '@nao/shared';
 import { STORY_ELEMENT_BLOCK_KIND } from '@nao/shared/story-parts';
 import { CODE_CITATION_KIND, MAX_CITATION_TEXT_LENGTH } from '@nao/shared/types';
-import type { LucideIcon } from 'lucide-react';
+import type { ComponentType, SVGProps } from 'react';
 import type { MentionOption, PromptHandle, SelectedMention } from 'prompt-mentions';
 import type { StoryBlockPart } from '@nao/shared/story-parts';
 import type { CitationData, StoryBlockReference } from '@nao/shared/types';
+
+import ChartColumn from '@/components/icons/chart-column.svg';
+import ChartLine from '@/components/icons/chart-line.svg';
+import ChartPie from '@/components/icons/chart-pie.svg';
+import Code from '@/components/icons/code.svg';
+import Gauge from '@/components/icons/gauge.svg';
+import LayoutPanelTop from '@/components/icons/layout-panel-top.svg';
+import MapPin from '@/components/icons/map-pin.svg';
+import Quote from '@/components/icons/quote.svg';
+import Table from '@/components/icons/table.svg';
+import { formatCodeLines } from '@/lib/context-file-link';
+
+/** Plain SVGs: prompt-mentions draws pills outside of React renders, where lucide icons, which read a context, come out empty. */
+type PillIcon = ComponentType<SVGProps<SVGSVGElement>>;
 
 export { CITATION_MENTION_TRIGGER };
 
@@ -16,7 +29,7 @@ const CITATION_TOKEN = new RegExp(`${CITATION_MENTION_TRIGGER}\\[([^\\]\\s]+)\\]
 const CITATION_TOKEN_WITH_BLANKS = new RegExp(`( ?)${CITATION_TOKEN.source}( ?)`, 'g');
 const MAX_PILL_QUOTE_LENGTH = 32;
 
-const BLOCK_ICONS: Record<string, LucideIcon> = {
+const BLOCK_ICONS: Record<string, PillIcon> = {
 	kpi: Gauge,
 	'data-table': Table,
 	'point-map': MapPin,
@@ -39,10 +52,20 @@ export function describeCitationSource({ start, end, block }: CitationData): str
 		return `@code · ${describeCodeSource(block)}`;
 	}
 	if (block.kind === STORY_ELEMENT_BLOCK_KIND && block.part) {
-		return `@element · ${partName(block.part)}`;
+		return '@element';
 	}
-	const source = block.title ? `@${block.kind} block · ${block.title}` : `@${block.kind} block`;
-	return withPartName(source, block);
+	return `@${block.kind} block`;
+}
+
+/** `Monthly Revenue · Feb 2018`: the block a citation points at, then the part of it, if any. */
+export function describeCitedBlock({ block }: CitationData): string {
+	return citedBlockNames(block).join(' · ');
+}
+
+/** The quoted text of a citation, left out when it only repeats the name of the cited block or part. */
+export function describeCitationQuote({ text, block }: CitationData): string {
+	const quote = toSingleLine(text);
+	return citedBlockNames(block).some((name) => toSingleLine(name) === quote) ? '' : text;
 }
 
 export function isCodeCitation({ block }: CitationData): boolean {
@@ -207,6 +230,13 @@ function withPartName(
 	return `${blockLabel} · ${shorten(toSingleLine(partName(part)))}`;
 }
 
+function citedBlockNames(block: StoryBlockReference | undefined): string[] {
+	if (!block || block.kind === 'text' || block.kind === CODE_CITATION_KIND) {
+		return [];
+	}
+	return [block.title, block.part && partName(block.part)].filter((name): name is string => Boolean(name));
+}
+
 function truncateForPill(text: string): string {
 	return text.length > MAX_PILL_QUOTE_LENGTH ? `${text.slice(0, MAX_PILL_QUOTE_LENGTH).trimEnd()}…` : text;
 }
@@ -238,11 +268,10 @@ function describeCodeSource({ title, lines }: StoryBlockReference): string {
 	if (!lines) {
 		return source;
 	}
-	const range = lines.start === lines.end ? `L${lines.start}` : `L${lines.start}–${lines.end}`;
-	return `${source} · ${range}`;
+	return `${source} · ${formatCodeLines(lines)}`;
 }
 
-function citationIcon({ block }: CitationData): LucideIcon {
+function citationIcon({ block }: CitationData): PillIcon {
 	const kind = block?.kind ?? 'text';
 	if (kind === 'text') {
 		return Quote;

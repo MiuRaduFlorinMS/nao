@@ -83,8 +83,8 @@ const contextDraftMocks = vi.hoisted(() => ({
 vi.mock('../../src/queries/context-branch-ownership.queries', () => branchOwnershipMocks);
 vi.mock('../../src/queries/context-recommendation.queries', () => contextConfigMocks);
 vi.mock('../../src/queries/context-draft.queries', () => contextDraftMocks);
-vi.mock('../../src/utils/logger', () => {
-	const redactCredentialedUrls = (value: string) => value.replace(/:\/\/[^/\s@]+@/g, '://***@');
+vi.mock('../../src/utils/logger', async () => {
+	const { redactCredentialedUrls } = await import('../../src/utils/credential-redaction');
 	return {
 		logger: {
 			warn: loggerMocks.warn,
@@ -100,6 +100,7 @@ import {
 	getFileTree,
 	MAX_CONTEXT_FILE_SIZE,
 	readFileContent,
+	searchFileContents,
 	writeFileContent,
 } from '../../src/services/context-explorer.service';
 import {
@@ -122,13 +123,17 @@ import {
 	getDeploymentContextSource,
 	getHistoricalContextDiffActions,
 	getLiveContextUpdateStatus,
+	listContextRepositoryBranches,
 	normalizeRemote,
+	pullContextBranch,
 	pullLiveContext,
+	readContextChangesPatch,
 	resolveContextExplorerGit,
 	resolveContextExplorerGitSafely,
 	sanitizeContextSourceRepositoryUrl,
 	sanitizeLiveContextError,
 	switchContextBranch,
+	undoLastContextCommit,
 	updateContextWorktree,
 } from '../../src/services/context-explorer-git.service';
 import { pushContextExplorerBranch } from '../../src/services/context-explorer-pr.service';
@@ -137,6 +142,7 @@ import {
 	parseGenericRepositoryUrl,
 	parseReviewRequestLink,
 } from '../../src/services/generic-git';
+import { withSharedAccessToken } from '../../src/services/review-request-provider';
 import {
 	getContextWorktreePath,
 	resolveContextRepository,
@@ -154,6 +160,7 @@ import {
 	localProvider,
 	runGit,
 	snapshot,
+	writeFiles,
 } from '../helpers/context-git-fixture';
 import { useTemporaryFolders } from '../helpers/temporary-folders';
 
@@ -1366,6 +1373,26 @@ describe('context explorer worktrees', { timeout: 15_000 }, () => {
 		expectLiveUnchanged(fixture.live, before);
 	});
 
+	it.each([
+		['personal accounts', (provider: ContextRepositoryProvider) => provider, 'nao <naoagent@getnao.io>'],
+		[
+			'a shared access token',
+			(provider: ContextRepositoryProvider) => withSharedAccessToken(provider, 'shared-token'),
+			'Test User <test@example.com>',
+		],
+	])('credits the co-author of commits made through %s', async (_, withAccess, coAuthor) => {
+		const fixture = createFixture();
+		const context = { ...fixture.context, providerOverride: withAccess(localProvider(fixture.bare)) };
+		const access = await fileAccess(context);
+		const file = await readFileContent('/context.md', access);
+		await writeFileContent('/context.md', 'co-authored edit\n', file.hash, access);
+		await createContextBranchAndCommit(context, { paths: ['/context.md'], message: 'Co-authored edit' });
+
+		const repo = await ensureContextWorktree(context);
+		const trailers = runGit(repo.worktreeRoot, ['log', '-1', '--format=%(trailers:key=Co-authored-by,valueonly)']);
+		expect(trailers.toString().trim()).toBe(coAuthor);
+	});
+
 	it('encodes unsafe user ids without escaping the project worktree directory', async () => {
 		const fixture = createFixture();
 		const repo = await ensureContextWorktree({ ...fixture.context, userId: '../other/user' });
@@ -1755,6 +1782,185 @@ describe('context explorer worktrees', { timeout: 15_000 }, () => {
 		expectLiveUnchanged(fixture.live, before);
 	});
 
+	it('shows the working copy in the file tree while keeping live-only files', async () => {
+		const fixture = createFixture({
+			'nao_config.yaml': 'name: test\n',
+			'context.md': 'repository content\n',
+			'dropped.md': 'old table\n',
+		});
+		fs.writeFileSync(path.join(fixture.live, 'live-only.md'), 'not in the repository\n');
+		const access = await fileAccess(fixture.context);
+		const worktreeRoot = path.join(fixture.root, '.nao', 'worktrees', 'project-id', 'user-1');
+		fs.mkdirSync(path.join(worktreeRoot, 'databases'));
+		fs.writeFileSync(path.join(worktreeRoot, 'databases', 'new_table.md'), 'synced table\n');
+		fs.rmSync(path.join(worktreeRoot, 'dropped.md'));
+
+		const tree = await getFileTree(access);
+
+		expect(tree.map((entry) => entry.path)).toEqual([
+			'/databases',
+			'/context.md',
+			'/live-only.md',
+			'/nao_config.yaml',
+		]);
+		expect(tree[0].children?.map((entry) => entry.path)).toEqual(['/databases/new_table.md']);
+		expect((await readFileContent('/databases/new_table.md', access)).content).toBe('synced table\n');
+		expect((await readFileContent('/live-only.md', access)).content).toBe('not in the repository\n');
+		expect((await searchFileContents('table', access)).results.map((result) => result.path)).toEqual([
+			'/databases/new_table.md',
+		]);
+		expect((await searchFileContents('repository', access)).results.map((result) => result.path).sort()).toEqual([
+			'/context.md',
+			'/live-only.md',
+		]);
+	});
+
+	it('reads the same untracked worktree copy that content search uses', async () => {
+		const fixture = createFixture();
+		fs.writeFileSync(path.join(fixture.live, 'synced.md'), 'live-only text\n');
+		const access = await fileAccess(fixture.context);
+		const repo = await ensureContextWorktree(fixture.context);
+		fs.writeFileSync(path.join(repo.worktreeRoot, 'synced.md'), 'working-copy text\n');
+
+		expect((await searchFileContents('working-copy', access)).results.map((result) => result.path)).toEqual([
+			'/synced.md',
+		]);
+		expect((await searchFileContents('live-only', access)).results).toEqual([]);
+		expect((await readFileContent('/synced.md', access)).content).toBe('working-copy text\n');
+	});
+
+	it('finds live-only files even when tracked live files fill the search limit', async () => {
+		const trackedFiles = Object.fromEntries(
+			Array.from({ length: 300 }, (_, index) => [`databases/table_${index}.md`, 'shared term\n']),
+		);
+		const fixture = createFixture({ 'nao_config.yaml': 'name: test\n', ...trackedFiles });
+		writeFiles(fixture.live, trackedFiles);
+		fs.mkdirSync(path.join(fixture.live, 'zz'));
+		fs.writeFileSync(path.join(fixture.live, 'zz', 'live-only.md'), 'shared term\n');
+		const access = await fileAccess(fixture.context);
+		const repo = await ensureContextWorktree(fixture.context);
+		for (const filePath of Object.keys(trackedFiles)) {
+			fs.writeFileSync(path.join(repo.worktreeRoot, filePath), 'edited on the branch\n');
+		}
+
+		const response = await searchFileContents('shared term', access);
+
+		expect(response.results.map((result) => result.path)).toEqual(['/zz/live-only.md']);
+		expect(response.truncated).toBe(false);
+	});
+
+	it('hides generated .meta changes behind visible changes and commits them alongside', async () => {
+		const fixture = createFixture();
+		const access = await fileAccess(fixture.context);
+		const file = await readFileContent('/context.md', access);
+		await writeFileContent('/context.md', 'synced\n', file.hash, access);
+		const worktreeRoot = path.join(fixture.root, '.nao', 'worktrees', 'project-id', 'user-1');
+		fs.mkdirSync(path.join(worktreeRoot, '.meta', 'databases'), { recursive: true });
+		fs.writeFileSync(path.join(worktreeRoot, '.meta', 'databases', 'columns.json'), '{"version":1}\n');
+
+		expect((await getChangedContextFiles(fixture.context)).map((entry) => entry.path)).toEqual(['/context.md']);
+
+		await createContextBranchAndCommit(fixture.context, { paths: ['/context.md'], message: 'Sync' });
+
+		expect(runGit(worktreeRoot, ['show', 'HEAD:.meta/databases/columns.json']).toString()).toBe('{"version":1}\n');
+		expect(await getChangedContextFiles(fixture.context)).toEqual([]);
+
+		fs.writeFileSync(path.join(worktreeRoot, '.meta', 'databases', 'columns.json'), '{"version":2}\n');
+		expect((await getChangedContextFiles(fixture.context)).map((entry) => entry.path)).toEqual([
+			'/.meta/databases/columns.json',
+		]);
+	});
+
+	it('rejects partial commits while generated .meta changes are pending', async () => {
+		const fixture = createFixture();
+		const access = await fileAccess(fixture.context);
+		const file = await readFileContent('/context.md', access);
+		await writeFileContent('/context.md', 'synced\n', file.hash, access);
+		const worktreeRoot = path.join(fixture.root, '.nao', 'worktrees', 'project-id', 'user-1');
+		fs.writeFileSync(path.join(worktreeRoot, 'other.md'), 'also synced\n');
+		fs.mkdirSync(path.join(worktreeRoot, '.meta', 'databases'), { recursive: true });
+		fs.writeFileSync(path.join(worktreeRoot, '.meta', 'databases', 'columns.json'), '{"version":1}\n');
+
+		await expect(
+			createContextBranchAndCommit(fixture.context, { paths: ['/context.md'], message: 'Partial sync' }),
+		).rejects.toThrow('Generated files and metadata must be committed together. Select all synced files.');
+
+		await commitContextChanges(fixture.context, { paths: 'all', message: 'Sync' });
+
+		expect(runGit(worktreeRoot, ['show', 'HEAD:.meta/databases/columns.json']).toString()).toBe('{"version":1}\n');
+		expect(await getChangedContextFiles(fixture.context)).toEqual([]);
+	});
+
+	it('rejects individual discards while generated .meta changes are pending', async () => {
+		const fixture = createFixture({
+			'nao_config.yaml': 'name: test\n',
+			'context.md': 'original context\n',
+			'other.md': 'original other\n',
+			'.meta/databases/columns.json': '{"version":1}\n',
+		});
+		const repo = await ensureContextWorktree(fixture.context);
+		fs.writeFileSync(path.join(repo.worktreeRoot, 'context.md'), 'updated context\n');
+		fs.writeFileSync(path.join(repo.worktreeRoot, 'other.md'), 'updated other\n');
+		fs.writeFileSync(path.join(repo.worktreeRoot, '.meta/databases/columns.json'), '{"version":2}\n');
+
+		await expect(discardContextFileChange(fixture.context, '/context.md')).rejects.toThrow(
+			'Generated files and metadata must be discarded together. Discard all changes instead.',
+		);
+
+		expect(fs.readFileSync(path.join(repo.worktreeRoot, 'context.md'), 'utf8')).toBe('updated context\n');
+		expect(fs.readFileSync(path.join(repo.worktreeRoot, 'other.md'), 'utf8')).toBe('updated other\n');
+		expect(fs.readFileSync(path.join(repo.worktreeRoot, '.meta/databases/columns.json'), 'utf8')).toBe(
+			'{"version":2}\n',
+		);
+
+		await discardAllContextChanges(fixture.context);
+
+		expect(await getChangedContextFiles(fixture.context)).toEqual([]);
+		expect(fs.readFileSync(path.join(repo.worktreeRoot, '.meta/databases/columns.json'), 'utf8')).toBe(
+			'{"version":1}\n',
+		);
+	});
+
+	it('commits every change of a large sync together with its metadata', async () => {
+		const fixture = createFixture();
+		const repo = await ensureContextWorktree(fixture.context);
+		fs.mkdirSync(path.join(repo.worktreeRoot, 'databases'));
+		for (let index = 0; index < 501; index++) {
+			fs.writeFileSync(path.join(repo.worktreeRoot, 'databases', `table_${index}.md`), `table ${index}\n`);
+		}
+		fs.mkdirSync(path.join(repo.worktreeRoot, '.meta', 'databases'), { recursive: true });
+		fs.writeFileSync(path.join(repo.worktreeRoot, '.meta', 'databases', 'columns.json'), '{"version":1}\n');
+
+		await createContextBranchAndCommit(fixture.context, { paths: 'all', message: 'Large sync' });
+
+		expect(await getChangedContextFiles(fixture.context)).toEqual([]);
+		expect(
+			runGit(repo.worktreeRoot, ['ls-tree', '-r', '--name-only', 'HEAD', 'databases'])
+				.toString()
+				.trim()
+				.split('\n'),
+		).toHaveLength(501);
+	});
+
+	it('reads the patch of the selected changes only, cut to the given length', async () => {
+		const fixture = createFixture({
+			'nao_config.yaml': 'name: test\n',
+			'notes[1].md': 'repository content\n',
+			'notes1.md': 'other\n',
+		});
+		const access = await fileAccess(fixture.context);
+		const selectedFile = await readFileContent('/notes[1].md', access);
+		const otherFile = await readFileContent('/notes1.md', access);
+		await writeFileContent('/notes[1].md', 'selected\n', selectedFile.hash, access);
+		await writeFileContent('/notes1.md', 'unselected\n', otherFile.hash, access);
+
+		const patch = await readContextChangesPatch(fixture.context, ['/notes[1].md'], 10_000);
+
+		expect(patch).toContain('-repository content\n+selected');
+		expect(patch).not.toContain('unselected');
+		expect(await readContextChangesPatch(fixture.context, ['/notes[1].md'], 12)).toHaveLength(12);
+	});
+
 	it('uses the logged-in nao user as the commit identity', async () => {
 		const fixture = createFixture();
 		fixture.context.user = { name: 'Nao Account', email: 'nao-account@example.com' };
@@ -1823,6 +2029,9 @@ describe('context explorer worktrees', { timeout: 15_000 }, () => {
 			aheadCommitCount: 1,
 			unpushedCommitCount: 1,
 		});
+		expect(committedBranchStatus.branches?.unpushedCommits.map((commit) => commit.subject)).toEqual([
+			'Commit branch edit',
+		]);
 
 		await pushContextExplorerBranch(fixture.context);
 		const pushedBranchStatus = await getContextRepositoryStatus(fixture.context);
@@ -1839,7 +2048,45 @@ describe('context explorer worktrees', { timeout: 15_000 }, () => {
 		});
 		const newCommitStatus = await getContextRepositoryStatus(fixture.context);
 		expect(newCommitStatus.branches?.unpushedCommitCount).toBe(1);
+		expect(newCommitStatus.branches?.unpushedCommits.map((commit) => commit.subject)).toEqual([
+			'Commit another edit',
+		]);
 		expectLiveUnchanged(fixture.live, before);
+	});
+
+	it('takes the last commit back into the changes while it is not pushed, and never once pushed', async () => {
+		const fixture = createFixture();
+		await createContextBranch(fixture.context, 'nao/undo');
+		const access = await fileAccess(fixture.context);
+		const file = await readFileContent('/context.md', access);
+		await writeFileContent('/context.md', 'first edit\n', file.hash, access);
+		await commitContextChanges(fixture.context, { paths: ['/context.md'], message: 'First edit' });
+		await pushContextExplorerBranch(fixture.context);
+
+		await expect(undoLastContextCommit(fixture.context)).rejects.toThrow('not pushed yet');
+
+		const pushedFile = await readFileContent('/context.md', access);
+		await writeFileContent('/context.md', 'second edit\n', pushedFile.hash, access);
+		await commitContextChanges(fixture.context, { paths: ['/context.md'], message: 'Second edit' });
+		await undoLastContextCommit(fixture.context);
+
+		const status = await getContextRepositoryStatus(fixture.context);
+		expect(status.branches?.unpushedCommits).toEqual([]);
+		expect((await getChangedContextFiles(fixture.context)).map((changed) => changed.path)).toEqual(['/context.md']);
+		expect((await readFileContent('/context.md', access)).content).toBe('second edit\n');
+	});
+
+	it('refuses to undo a commit pushed from another checkout', async () => {
+		const fixture = createFixture();
+		await createContextBranch(fixture.context, 'nao/undo-elsewhere');
+		const access = await fileAccess(fixture.context);
+		const file = await readFileContent('/context.md', access);
+		await writeFileContent('/context.md', 'edit\n', file.hash, access);
+		await commitContextChanges(fixture.context, { paths: ['/context.md'], message: 'Edit' });
+		const repo = await ensureContextWorktree(fixture.context);
+		runGit(repo.worktreeRoot, ['push', '--quiet', fixture.bare, 'HEAD:refs/heads/nao/undo-elsewhere']);
+
+		await expect(undoLastContextCommit(fixture.context)).rejects.toThrow('not pushed yet');
 	});
 
 	it('shows only the default branch and branches owned by the current user', async () => {
@@ -1857,15 +2104,70 @@ describe('context explorer worktrees', { timeout: 15_000 }, () => {
 		expect(status.branches?.branches).not.toContain('origin');
 	});
 
-	it('rejects switching to a branch owned by another user', async () => {
+	it('opens a branch of another user read-only at its pushed head', async () => {
 		const fixture = createFixture();
-		const repo = await ensureContextWorktree(fixture.context);
-		runGit(repo.worktreeRoot, ['branch', 'colleague']);
+		await ensureContextWorktree(fixture.context);
+		const colleagueHead = pushBranch(fixture, 'colleague', 'colleague@example.com', {
+			'context.md': 'colleague\n',
+		});
 		branchOwnershipMocks.owners.set('project-id:colleague', 'user-2');
 
-		await expect(switchContextBranch(fixture.context, 'colleague')).rejects.toMatchObject({
+		const branches = await switchContextBranch(fixture.context, 'colleague');
+		const access = await fileAccess(fixture.context);
+		const file = await readFileContent('/context.md', access);
+
+		expect(branches).toMatchObject({ currentBranch: 'colleague', isCurrentBranchOwned: false });
+		expect(file).toMatchObject({ content: 'colleague\n', isEditable: false, reason: 'branch-of-others' });
+		await expect(writeFileContent('/context.md', 'edit\n', file.hash, access)).rejects.toMatchObject({
 			code: 'FORBIDDEN',
 		});
+		await expect(pushContextExplorerBranch(fixture.context)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		expect(runGit(fixture.seed, ['rev-parse', 'colleague']).toString().trim()).toBe(colleagueHead);
+	});
+
+	it('pulls the latest pushed commit of a branch of another user', async () => {
+		const fixture = createFixture();
+		const repo = await ensureContextWorktree(fixture.context);
+		pushBranch(fixture, 'colleague', 'colleague@example.com', { 'context.md': 'colleague\n' });
+		branchOwnershipMocks.owners.set('project-id:colleague', 'user-2');
+		await switchContextBranch(fixture.context, 'colleague');
+		const newHead = pushCommitOnBranch(fixture, 'colleague', { 'context.md': 'colleague again\n' });
+
+		await pullContextBranch(fixture.context);
+
+		expect(runGit(repo.worktreeRoot, ['rev-parse', 'HEAD']).toString().trim()).toBe(newHead);
+	});
+
+	it('fast-forwards an own branch to its pushed head, unless it holds unpushed commits', async () => {
+		const fixture = createFixture();
+		const repo = await ensureContextWorktree(fixture.context);
+		await createContextBranch(fixture.context, 'nao/shared');
+		await commitContextFile(fixture, 'first\n');
+		await pushContextExplorerBranch(fixture.context);
+		const pushedHead = pushCommitOnBranch(fixture, 'nao/shared', { 'context.md': 'pushed elsewhere\n' });
+
+		await pullContextBranch(fixture.context);
+		expect(runGit(repo.worktreeRoot, ['rev-parse', 'HEAD']).toString().trim()).toBe(pushedHead);
+
+		pushCommitOnBranch(fixture, 'nao/shared', { 'context.md': 'pushed again\n' });
+		await commitContextFile(fixture, 'local\n');
+		await expect(pullContextBranch(fixture.context)).rejects.toMatchObject({ code: 'CONFLICT' });
+	});
+
+	it('lists every remote branch with its last author, marking the branches of the user', async () => {
+		const fixture = createFixture();
+		const repo = await ensureContextWorktree(fixture.context);
+		pushBranch(fixture, 'colleague', 'colleague@example.com', { 'context.md': 'colleague\n' });
+		pushBranch(fixture, 'by-email', 'TEST@example.com', { 'context.md': 'mine\n' });
+		runGit(repo.worktreeRoot, ['branch', 'nao/unpushed']);
+		branchOwnershipMocks.owners.set('project-id:nao/unpushed', 'user-1');
+
+		const { branches, canFilterMine } = await listContextRepositoryBranches(fixture.context);
+		const mineByName = Object.fromEntries(branches.map((branch) => [branch.name, branch.isMine]));
+
+		expect(canFilterMine).toBe(true);
+		expect(mineByName).toEqual({ main: true, colleague: false, 'by-email': true, 'nao/unpushed': true });
+		expect(branches.find((branch) => branch.name === 'colleague')?.author).toEqual({ name: 'Test', login: null });
 	});
 
 	it('returns an unavailable status when git is unavailable or no repository is connected', async () => {
@@ -2054,6 +2356,26 @@ describe('context explorer worktrees', { timeout: 15_000 }, () => {
 
 		expect(fs.readFileSync(externalFile, 'utf8')).toBe('external file\n');
 		expect(fs.lstatSync(nestedPath).isSymbolicLink()).toBe(true);
+	});
+
+	it('refuses to discard ignored files that are not listed as changes', async () => {
+		const fixture = createFixture({
+			'nao_config.yaml': 'name: test\n',
+			'.gitignore': '.meta/\nignored.md\n',
+		});
+		const repo = await ensureContextWorktree(fixture.context);
+		const metadataPath = path.join(repo.worktreeRoot, '.meta', 'databases', 'columns.json');
+		fs.mkdirSync(path.dirname(metadataPath), { recursive: true });
+		fs.writeFileSync(metadataPath, '{}\n');
+		fs.writeFileSync(path.join(repo.worktreeRoot, 'ignored.md'), 'local only\n');
+
+		for (const filePath of ['/.meta/databases/columns.json', '/ignored.md']) {
+			await expect(discardContextFileChange(fixture.context, filePath)).rejects.toThrow(
+				'This file has no changes.',
+			);
+		}
+		expect(fs.existsSync(metadataPath)).toBe(true);
+		expect(fs.existsSync(path.join(repo.worktreeRoot, 'ignored.md'))).toBe(true);
 	});
 
 	it('reads modified, added, and deleted files across a historical commit range', async () => {
@@ -2673,6 +2995,59 @@ function createBareOriginCloneFixture(): ContextGitFixture {
 	const fixture = createLocalCloneFixture();
 	runGit(fixture.live, ['remote', 'set-url', 'origin', fixture.bare]);
 	return fixture;
+}
+
+/** Pushes a branch committed by the given author from the seed clone, returning its head. */
+/** Adds a commit to a pushed branch from another checkout. */
+function pushCommitOnBranch(fixture: ContextGitFixture, branch: string, files: Record<string, string>): string {
+	runGit(fixture.seed, ['fetch', '--quiet', fixture.bare, `${branch}:${branch}`]);
+	runGit(fixture.seed, ['switch', '--quiet', branch]);
+	writeFiles(fixture.seed, files);
+	runGit(fixture.seed, ['add', '-A']);
+	runGit(fixture.seed, [
+		'-c',
+		'user.name=Test',
+		'-c',
+		'user.email=other@example.com',
+		'commit',
+		'--quiet',
+		'-m',
+		branch,
+	]);
+	runGit(fixture.seed, ['push', '--quiet', fixture.bare, branch]);
+	runGit(fixture.seed, ['switch', '--quiet', 'main']);
+	return runGit(fixture.seed, ['rev-parse', branch]).toString().trim();
+}
+
+async function commitContextFile(fixture: ContextGitFixture, content: string): Promise<void> {
+	const access = await fileAccess(fixture.context);
+	const file = await readFileContent('/context.md', access);
+	await writeFileContent('/context.md', content, file.hash, access);
+	await commitContextChanges(fixture.context, { paths: ['/context.md'], message: 'Edit context' });
+}
+
+function pushBranch(
+	fixture: ContextGitFixture,
+	branch: string,
+	authorEmail: string,
+	files: Record<string, string>,
+): string {
+	runGit(fixture.seed, ['switch', '--quiet', '-c', branch, 'main']);
+	writeFiles(fixture.seed, files);
+	runGit(fixture.seed, ['add', '-A']);
+	runGit(fixture.seed, [
+		'-c',
+		'user.name=Test',
+		'-c',
+		`user.email=${authorEmail}`,
+		'commit',
+		'--quiet',
+		'-m',
+		branch,
+	]);
+	runGit(fixture.seed, ['push', '--quiet', fixture.bare, branch]);
+	runGit(fixture.seed, ['switch', '--quiet', 'main']);
+	return runGit(fixture.seed, ['rev-parse', branch]).toString().trim();
 }
 
 function temporaryRoot(): string {

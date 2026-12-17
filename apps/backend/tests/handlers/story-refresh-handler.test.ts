@@ -5,34 +5,41 @@ const mocks = vi.hoisted(() => ({
 	getStoryProjectId: vi.fn(),
 	getStoryOwnerId: vi.fn(),
 	startStoryRefreshActivity: vi.fn(),
-	completeActivity: vi.fn(),
-	failActivity: vi.fn(),
-	refreshStoryData: vi.fn(),
-	warmStoryFilterOptions: vi.fn(),
+	deleteStoryViewerDataCache: vi.fn(),
+	deliverStoryOnRefresh: vi.fn(),
+	recordDeliverySkippedByRefresh: vi.fn(),
+	refreshStoryForActivity: vi.fn(),
+	warmStoryFilterOptionsByStoryId: vi.fn(),
+	recordStoryAutoFixAttempt: vi.fn(),
+	enqueueOnce: vi.fn(),
 }));
 
 vi.mock('../../src/queries/story.queries', () => ({
 	getStoryById: mocks.getStoryById,
 	getStoryProjectId: mocks.getStoryProjectId,
 	getStoryOwnerId: mocks.getStoryOwnerId,
+	recordStoryAutoFixAttempt: mocks.recordStoryAutoFixAttempt,
+}));
+vi.mock('../../src/queries/story-viewer-data-cache.queries', () => ({
+	deleteStoryViewerDataCache: mocks.deleteStoryViewerDataCache,
 }));
 vi.mock('../../src/queries/activity.queries', () => ({
 	startStoryRefreshActivity: mocks.startStoryRefreshActivity,
-	completeActivity: mocks.completeActivity,
-	failActivity: mocks.failActivity,
 }));
 vi.mock('../../src/services/live-story', () => ({
-	refreshStoryData: mocks.refreshStoryData,
+	refreshStoryForActivity: mocks.refreshStoryForActivity,
 }));
 vi.mock('../../src/services/story-filter-options', () => ({
-	warmStoryFilterOptions: mocks.warmStoryFilterOptions,
+	warmStoryFilterOptionsByStoryId: mocks.warmStoryFilterOptionsByStoryId,
 }));
 vi.mock('../../src/handlers/story-delivery.handler', () => ({
-	deliverStoryOnRefresh: vi.fn(async () => undefined),
+	deliverStoryOnRefresh: mocks.deliverStoryOnRefresh,
+	recordDeliverySkippedByRefresh: mocks.recordDeliverySkippedByRefresh,
 	STORY_DELIVERY_JOB_NAME: 'story-delivery',
+	StoryRecipientDeliveryError: class extends Error {},
 }));
 vi.mock('../../src/services/scheduler.service', () => ({
-	enqueueOnce: vi.fn(),
+	enqueueOnce: mocks.enqueueOnce,
 }));
 vi.mock('../../src/utils/analytics-event', () => ({
 	logAnalyticsEvent: vi.fn(),
@@ -41,55 +48,107 @@ vi.mock('../../src/utils/logger', () => ({
 	logger: { error: vi.fn(), warn: vi.fn() },
 }));
 
-import { runScheduledStoryRefresh } from '../../src/handlers/story-refresh.handler';
+import type { DBScheduledJob } from '../../src/db/abstractSchema';
+import { runScheduledStoryRefresh, storyRefreshHandler } from '../../src/handlers/story-refresh.handler';
+
+const LIVE_STORY = {
+	id: 'story-1',
+	chatId: 'chat-1',
+	slug: 'orders',
+	isLive: true,
+	archivedAt: null,
+	projectId: 'project-1',
+	userId: 'owner-1',
+};
 
 describe('scheduled Story refresh principal', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		mocks.getStoryById.mockResolvedValue({
-			id: 'story-1',
-			chatId: 'chat-1',
-			slug: 'orders',
-			isLive: true,
-			archivedAt: null,
-			projectId: 'project-1',
-			userId: 'owner-1',
-		});
+		mocks.getStoryById.mockResolvedValue(LIVE_STORY);
 		mocks.startStoryRefreshActivity.mockResolvedValue({ id: 'activity-1' });
-		mocks.refreshStoryData.mockResolvedValue({ queryData: {} });
-		mocks.warmStoryFilterOptions.mockResolvedValue(undefined);
+		mocks.deliverStoryOnRefresh.mockResolvedValue(undefined);
+		mocks.recordDeliverySkippedByRefresh.mockResolvedValue(undefined);
+		mocks.refreshStoryForActivity.mockResolvedValue({ queryData: {}, queriesRefreshed: 0 });
+		mocks.warmStoryFilterOptionsByStoryId.mockResolvedValue(undefined);
 	});
 
-	it('executes warehouse queries as the Story owner', async () => {
+	it.each([
+		['in a chat', 'chat-1'],
+		['standalone', null],
+	])('refreshes a story %s with the scheduler-verified billing access', async (_case, chatId) => {
+		mocks.getStoryById.mockResolvedValue({ ...LIVE_STORY, chatId });
+
 		await runScheduledStoryRefresh('story-1');
 
-		expect(mocks.refreshStoryData).toHaveBeenCalledWith('chat-1', 'orders', {
+		expect(mocks.refreshStoryForActivity).toHaveBeenCalledWith('story-1', 'activity-1', {
 			billingAccessVerifiedProjectId: 'project-1',
 		});
+	});
+
+	it('invalidates viewer caches and delivers recipient snapshots after every refresh', async () => {
+		await runScheduledStoryRefresh('story-1');
+
+		expect(mocks.deleteStoryViewerDataCache).toHaveBeenCalledWith('story-1');
+		expect(mocks.deliverStoryOnRefresh).toHaveBeenCalledWith('story-1', undefined, {});
 	});
 
 	it('warms story filter options after refreshing the data', async () => {
 		await runScheduledStoryRefresh('story-1');
 
-		expect(mocks.warmStoryFilterOptions).toHaveBeenCalledWith('chat-1', 'orders', {
+		expect(mocks.warmStoryFilterOptionsByStoryId).toHaveBeenCalledWith('story-1', {
 			billingAccessVerifiedProjectId: 'project-1',
 		});
 	});
 
 	it('keeps the refresh successful when warming filter options fails', async () => {
-		mocks.warmStoryFilterOptions.mockRejectedValue(new Error('warehouse timeout'));
+		mocks.warmStoryFilterOptionsByStoryId.mockRejectedValue(new Error('warehouse timeout'));
 
-		await runScheduledStoryRefresh('story-1');
-
-		expect(mocks.completeActivity).toHaveBeenCalled();
-		expect(mocks.failActivity).not.toHaveBeenCalled();
+		await expect(runScheduledStoryRefresh('story-1')).resolves.toBeUndefined();
+		expect(mocks.deliverStoryOnRefresh).toHaveBeenCalled();
 	});
 
-	it('fails the scheduled refresh when the owner has lost project access', async () => {
-		mocks.refreshStoryData.mockRejectedValue(new Error('You do not have access to this project.'));
+	it('fails the scheduled refresh, and the delivery waiting for it, when the owner has lost project access', async () => {
+		mocks.refreshStoryForActivity.mockRejectedValue(new Error('You do not have access to this project.'));
 
 		await expect(runScheduledStoryRefresh('story-1')).rejects.toThrow('access to this project');
-		expect(mocks.failActivity).toHaveBeenCalledWith('activity-1', 'You do not have access to this project.');
-		expect(mocks.completeActivity).not.toHaveBeenCalled();
+		expect(mocks.recordDeliverySkippedByRefresh).toHaveBeenCalledWith(
+			'story-1',
+			undefined,
+			'You do not have access to this project.',
+		);
+		expect(mocks.deliverStoryOnRefresh).not.toHaveBeenCalled();
+	});
+});
+
+describe('automatic fix of a failed scheduled refresh', () => {
+	const lastAttempt = { attempts: 3, maxAttempts: 3 } as DBScheduledJob;
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		mocks.getStoryById.mockResolvedValue(LIVE_STORY);
+		mocks.startStoryRefreshActivity.mockResolvedValue({ id: 'activity-1' });
+		mocks.refreshStoryForActivity.mockRejectedValue(new Error('column "revenue" does not exist'));
+		mocks.recordStoryAutoFixAttempt.mockResolvedValue(undefined);
+	});
+
+	it.each([
+		['tries a fix on the last retry', lastAttempt, true],
+		['waits for the last retry', { attempts: 1, maxAttempts: 3 } as DBScheduledJob, false],
+	])('%s', async (_case, job, expected) => {
+		await expect(storyRefreshHandler({ storyId: 'story-1' }, job)).rejects.toThrow('revenue');
+
+		expect(mocks.recordStoryAutoFixAttempt).toHaveBeenCalledTimes(expected ? 1 : 0);
+		if (expected) {
+			expect(mocks.recordStoryAutoFixAttempt).toHaveBeenCalledWith('story-1', expect.any(Date), {
+				name: 'story.auto_fix',
+				payload: {
+					storyId: 'story-1',
+					errorMessage: 'column "revenue" does not exist',
+					trigger: 'schedule',
+					attemptedAt: expect.any(Number),
+				},
+				maxAttempts: 1,
+			});
+		}
 	});
 });

@@ -1,4 +1,4 @@
-import { Activity, Dot, Globe, Lock, ShieldCheck, Users } from 'lucide-react';
+import { Activity, BadgeCheck, Dot, Globe, Lock, Users } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { StoryPanelDisplayMode, Visibility } from '@nao/shared/types';
 import { SimpleTooltip } from '@/components/ui/tooltip';
@@ -14,7 +14,7 @@ export const GRID_THUMBNAIL_CLASS =
 	'absolute top-0 left-0 right-0 bottom-12 pointer-events-none overflow-hidden bg-background dark:bg-background mx-1 mt-1 mb-2 rounded-lg';
 
 export const GRID_HOVER_ACTION_GRADIENT_CLASS =
-	'pointer-events-none absolute inset-x-0 top-0 z-[1] h-16 bg-gradient-to-b from-background/95 via-background/70 to-transparent opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 dark:from-background/95 dark:via-background/75';
+	'pointer-events-none absolute inset-x-0 top-0 z-[1] h-16 bg-gradient-to-b from-background/95 via-background/70 to-transparent opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-has-data-[state=open]:opacity-100 dark:from-background/95 dark:via-background/75';
 
 export function CardsSection({
 	title,
@@ -52,10 +52,21 @@ export function CardsGrid({ displayMode, children }: { displayMode: StoryPanelDi
 	);
 }
 
-export function GridCardFooter({ title, subtitle }: { title: string; subtitle: ReactNode }) {
+export function GridCardFooter({
+	title,
+	titleBadge,
+	subtitle,
+}: {
+	title: string;
+	titleBadge?: ReactNode;
+	subtitle: ReactNode;
+}) {
 	return (
 		<div className='flex-1 min-w-0 transition-transform duration-200 ease-out group-hover:-translate-y-0.5'>
-			<span className='block text-xs font-medium truncate mb-1'>{title}</span>
+			<div className='flex items-center gap-1 mb-1'>
+				<span className='text-xs font-medium truncate'>{title}</span>
+				{titleBadge}
+			</div>
 			<span className='flex items-center text-[10px] font-medium text-muted-foreground/60 truncate'>
 				{subtitle}
 			</span>
@@ -95,9 +106,9 @@ export function LiveBadge({ iconOnly = false }: { iconOnly?: boolean }) {
 export function CertifiedBadge({ certifiedByName }: { certifiedByName?: string | null }) {
 	return (
 		<SimpleTooltip content={certifiedByName ? `Certified by ${certifiedByName}` : 'Certified by an admin'}>
-			<span className='inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-amber-700 shadow-xs dark:border-amber-700 dark:bg-amber-950 dark:text-amber-300'>
-				<ShieldCheck className='size-3' />
-				<span className='text-[11px] font-medium truncate'>Certified</span>
+			<span className='inline-flex shrink-0 items-center text-amber-600 dark:text-amber-400'>
+				<BadgeCheck className='size-3.5 fill-amber-500/15' />
+				<span className='sr-only'>Certified</span>
 			</span>
 		</SimpleTooltip>
 	);

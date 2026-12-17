@@ -1,4 +1,4 @@
-import { buildStoryTableBlock } from './chart-block';
+import { escapeSingleQuotedStoryAttr, type StoryChartBlockInput } from './chart-block';
 import { type ColumnConditionalFormats, sanitizeConditionalFormats } from './conditional-formatting';
 import {
 	STORY_FILTER_ID_REGEX,
@@ -6,13 +6,14 @@ import {
 	STORY_FILTER_VALUE_TYPES,
 	type StoryFilterType,
 	type StoryFilterValueType,
+	TYPED_VALUE_FILTER_TYPES,
 } from './sql-template';
 import {
 	type ResolvedStoryParameters,
 	substituteStoryParameters,
 	substituteStoryParametersInAttributes,
 } from './story-parameter-template';
-import type { SeriesConfig } from './tools/display-chart';
+import { clampChartHeight, type SeriesConfig } from './tools/display-chart';
 import type * as displayMap from './tools/display-map';
 import type { ColorScale, MapType, RegionBoundaries } from './tools/display-map';
 import { ColorScaleEnum, MapTypeEnum } from './tools/display-map';
@@ -40,6 +41,9 @@ export interface ParsedChartBlock {
 	showLegend?: boolean;
 	comparisonMode?: 'percentage' | 'variation' | 'absolute' | 'none';
 	hideTotal?: boolean;
+	breakdownKey?: string;
+	breakdownLimit?: number;
+	height?: number;
 	/** The original `<chart ... />` tag this block was parsed from, when available. */
 	rawTag?: string;
 }
@@ -47,6 +51,10 @@ export interface ParsedChartBlock {
 export interface ParsedTableBlock {
 	queryId: string;
 	title: string;
+	/** Result columns to show, in order. */
+	columns?: string[];
+	/** Number of first rows to show. */
+	limit?: number;
 	conditionalFormats?: ColumnConditionalFormats;
 	/** The original `<table ... />` tag this block was parsed from, when available. */
 	rawTag?: string;
@@ -57,6 +65,13 @@ export interface ParsedMapBlock {
 	mapType: MapType;
 	latitudeKey?: string;
 	longitudeKey?: string;
+	originLatitudeKey?: string;
+	originLongitudeKey?: string;
+	destinationLatitudeKey?: string;
+	destinationLongitudeKey?: string;
+	widthKey?: string;
+	curved?: boolean;
+	arrows?: boolean;
 	labelKey?: string;
 	tooltipKeys?: string[];
 	color?: string;
@@ -70,6 +85,8 @@ export interface ParsedMapBlock {
 	boundariesJoinProperty?: string;
 	geometryKey?: string;
 	title: string;
+	/** Coordinate columns a point or lines map cannot render without; the block shows a placeholder naming them. */
+	missingAttributes?: string[];
 	/** The original `<map ... />` tag this block was parsed from, when available. */
 	rawTag?: string;
 }
@@ -96,6 +113,7 @@ export interface ParsedFilterBlock {
 	metric?: string;
 	/** The original `<filter ... />` tag this block was parsed from, when available. */
 	rawTag?: string;
+	optionsQueryId?: string;
 }
 
 export const STORY_PARAMETER_TYPES = ['metric', 'value'] as const;
@@ -125,6 +143,11 @@ export type Segment =
 	| { type: 'grid'; cols: number; widths: number[] | null; children: Segment[] };
 
 export const TAG_ATTRS = String.raw`(?:[^>"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*?`;
+
+/** A table tag alone on a line, possibly as a list item, as chat answers write it; four spaces of indent make it code. */
+export const TABLE_TAG_LINE_PATTERN = new RegExp(
+	String.raw`^ {0,3}(?:[-*+]\s+)?<table\s+(${TAG_ATTRS})\/?>(?:\s*<\/table>)?\s*$`,
+);
 
 export function chartTagRegex(flags = ''): RegExp {
 	return new RegExp(String.raw`<chart\s+(${TAG_ATTRS})\/?>`, flags);
@@ -188,6 +211,7 @@ export function parseChartBlock(attrString: string): ParsedChartBlock | null {
 	const yAxisMax = parseOptionalNumberAttr(attrs.y_axis_max);
 	const yAxisRightMin = parseOptionalNumberAttr(attrs.y_axis_right_min);
 	const yAxisRightMax = parseOptionalNumberAttr(attrs.y_axis_right_max);
+	const requestedHeight = parseOptionalNumberAttr(attrs.height);
 
 	return {
 		queryId: attrs.query_id,
@@ -207,6 +231,9 @@ export function parseChartBlock(attrString: string): ParsedChartBlock | null {
 		showLegend: parseOptionalBooleanAttr(attrs.show_legend),
 		comparisonMode: (attrs.comparison_mode as ParsedChartBlock['comparisonMode']) || undefined,
 		hideTotal: attrs.hide_total === 'true',
+		breakdownKey: attrs.breakdown_key || undefined,
+		breakdownLimit: parseOptionalNumberAttr(attrs.breakdown_limit),
+		height: requestedHeight === undefined ? undefined : clampChartHeight(requestedHeight),
 	};
 }
 
@@ -219,8 +246,46 @@ export function parseTableBlock(attrString: string): ParsedTableBlock | null {
 	return {
 		queryId: attrs.query_id,
 		title: attrs.title || '',
+		columns: parseStringListAttribute(attrs.columns),
+		limit: parsePositiveIntegerAttribute(attrs.limit),
 		conditionalFormats: parseConditionalFormats(attrs.formatting),
 	};
+}
+
+function parseStringListAttribute(value: string | undefined): string[] | undefined {
+	const items = (value ?? '')
+		.split(',')
+		.map((item) => item.trim())
+		.filter(Boolean);
+	return items.length > 0 ? items : undefined;
+}
+
+function parsePositiveIntegerAttribute(value: string | undefined): number | undefined {
+	const parsed = Number(value);
+	return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Replaces each table tag written on a line of its own, outside code fences, for outputs that cannot draw it
+ * (copied text, other chat apps). Returns the text unchanged when it holds none.
+ */
+export function replaceTableTagLines(text: string, render: (table: ParsedTableBlock) => string): string {
+	let openFence: string | null = null;
+	return text
+		.split('\n')
+		.map((line) => {
+			const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+			if (fence && !openFence) {
+				openFence = fence;
+			} else if (fence && openFence && fence[0] === openFence[0] && fence.length >= openFence.length) {
+				openFence = null;
+				return line;
+			}
+			const match = openFence ? null : TABLE_TAG_LINE_PATTERN.exec(line);
+			const table = match ? parseTableBlock(match[1]) : null;
+			return table ? render(table) : line;
+		})
+		.join('\n');
 }
 
 export function parseMapBlock(attrString: string): ParsedMapBlock | null {
@@ -229,15 +294,20 @@ export function parseMapBlock(attrString: string): ParsedMapBlock | null {
 		return null;
 	}
 	const mapType = MapTypeEnum.catch('points').parse(attrs.map_type);
-	if (mapType !== 'choropleth' && (!attrs.latitude_key || !attrs.longitude_key)) {
-		return null;
-	}
+	const missingAttributes = getMissingCoordinateAttributes(mapType, attrs);
 
 	return {
 		queryId: attrs.query_id,
 		mapType,
 		latitudeKey: attrs.latitude_key || undefined,
 		longitudeKey: attrs.longitude_key || undefined,
+		originLatitudeKey: attrs.origin_latitude_key || undefined,
+		originLongitudeKey: attrs.origin_longitude_key || undefined,
+		destinationLatitudeKey: attrs.destination_latitude_key || undefined,
+		destinationLongitudeKey: attrs.destination_longitude_key || undefined,
+		widthKey: attrs.width_key || undefined,
+		curved: parseOptionalBooleanAttr(attrs.curved),
+		arrows: parseOptionalBooleanAttr(attrs.arrows),
 		labelKey: attrs.label_key || undefined,
 		tooltipKeys: parseStringArrayAttribute(attrs.tooltip_keys),
 		color: attrs.color || undefined,
@@ -251,8 +321,26 @@ export function parseMapBlock(attrString: string): ParsedMapBlock | null {
 		boundariesJoinProperty: attrs.boundaries_join_property || undefined,
 		geometryKey: attrs.geometry_key || undefined,
 		title: attrs.title || '',
+		...(missingAttributes.length > 0 && { missingAttributes }),
 	};
 }
+
+function getMissingCoordinateAttributes(mapType: MapType, attrs: Record<string, string>): string[] {
+	if (mapType === 'choropleth') {
+		return [];
+	}
+	if (mapType === 'lines') {
+		return attrs.geometry_key ? [] : LINE_SEGMENT_ATTRIBUTES.filter((key) => !attrs[key]);
+	}
+	return ['latitude_key', 'longitude_key'].filter((key) => !attrs[key]);
+}
+
+const LINE_SEGMENT_ATTRIBUTES = [
+	'origin_latitude_key',
+	'origin_longitude_key',
+	'destination_latitude_key',
+	'destination_longitude_key',
+];
 
 /** Maps a parsed story `<map>` block to the `displayMap` tool input consumed by the live and static renderers. */
 export function mapBlockToInput(map: ParsedMapBlock): displayMap.Input {
@@ -261,6 +349,13 @@ export function mapBlockToInput(map: ParsedMapBlock): displayMap.Input {
 		map_type: (map.mapType || 'points') as displayMap.Input['map_type'],
 		latitude_key: map.latitudeKey,
 		longitude_key: map.longitudeKey,
+		origin_latitude_key: map.originLatitudeKey,
+		origin_longitude_key: map.originLongitudeKey,
+		destination_latitude_key: map.destinationLatitudeKey,
+		destination_longitude_key: map.destinationLongitudeKey,
+		width_key: map.widthKey,
+		curved: map.curved,
+		arrows: map.arrows,
 		label_key: map.labelKey,
 		tooltip_keys: map.tooltipKeys,
 		color: map.color,
@@ -275,6 +370,36 @@ export function mapBlockToInput(map: ParsedMapBlock): displayMap.Input {
 		geometry_key: map.geometryKey,
 		title: map.title,
 	};
+}
+
+/** Maps a parsed story `<chart>` block back to the input `buildStoryChartBlock` writes the tag from. */
+export function chartBlockToInput(chart: ParsedChartBlock): StoryChartBlockInput {
+	return {
+		query_id: chart.queryId,
+		chart_type: chart.chartType as StoryChartBlockInput['chart_type'],
+		x_axis_key: chart.xAxisKey || undefined,
+		x_axis_type: (chart.xAxisType || null) as StoryChartBlockInput['x_axis_type'],
+		x_axis_label: chart.xAxisLabel,
+		series: chart.series,
+		y_axis_min: chart.yAxisMin,
+		y_axis_max: chart.yAxisMax,
+		y_axis_label: chart.yAxisLabel,
+		y_axis_right_min: chart.yAxisRightMin,
+		y_axis_right_max: chart.yAxisRightMax,
+		y_axis_right_label: chart.yAxisRightLabel,
+		title: chart.title,
+		show_data_labels: chart.showDataLabels,
+		show_legend: chart.showLegend,
+		comparison_mode: chart.comparisonMode,
+		hide_total: chart.hideTotal,
+		breakdown_key: chart.breakdownKey,
+		breakdown_limit: chart.breakdownLimit,
+		height: chart.height,
+	};
+}
+
+export function incompleteMapMessage(map: ParsedMapBlock): string {
+	return `Map cannot be displayed: the <map> tag is missing ${map.missingAttributes?.join(', ')} (query: ${map.queryId})`;
 }
 
 export function parseFilterBlock(attrString: string): ParsedFilterBlock | null {
@@ -292,9 +417,11 @@ export function parseFilterBlock(attrString: string): ParsedFilterBlock | null {
 	const needsOptionsSource = filterType === 'select' || filterType === 'multi_select';
 	const hasHardcodedOptions = Boolean(options?.length);
 	const hasTableSource = Boolean(attrs.table && attrs.column);
-	if (needsOptionsSource && !hasHardcodedOptions && !hasTableSource && !attrs.dimension) {
+	const hasOptionsQuerySource = Boolean(attrs.options_query_id);
+	if (needsOptionsSource && !hasHardcodedOptions && !hasTableSource && !hasOptionsQuerySource && !attrs.dimension) {
 		return null;
 	}
+	const optionsQueryId = attrs.options_query_id;
 
 	return {
 		id: attrs.id,
@@ -304,7 +431,9 @@ export function parseFilterBlock(attrString: string): ParsedFilterBlock | null {
 		...(attrs.table && { table: attrs.table }),
 		...(attrs.database_id && { databaseId: attrs.database_id }),
 		...(hasHardcodedOptions && { options }),
-		...(filterType === 'text' && isFilterValueType(attrs.value_type) && { valueType: attrs.value_type }),
+		...(optionsQueryId && { optionsQueryId }),
+		...(TYPED_VALUE_FILTER_TYPES.includes(filterType) &&
+			isFilterValueType(attrs.value_type) && { valueType: attrs.value_type }),
 		...(needsOptionsSource && attrs.depends_on && { dependsOn: attrs.depends_on }),
 		...(needsOptionsSource && attrs.allow_custom === 'true' && { allowCustom: true }),
 		...(attrs.dimension && { dimension: attrs.dimension }),
@@ -456,11 +585,8 @@ export function injectTableFormatting(
 			return fullTag;
 		}
 
-		return buildStoryTableBlock({
-			query_id: attrs.query_id,
-			title: attrs.title || undefined,
-			conditional_formats: conditionalFormats,
-		});
+		const formattingAttr = `formatting='${escapeSingleQuotedStoryAttr(JSON.stringify(conditionalFormats))}'`;
+		return fullTag.replace(/\s*\/?>$/, ` ${formattingAttr} />`);
 	});
 }
 
@@ -844,6 +970,13 @@ export function extractQueryIds(code: string): Set<string> {
 			}
 		}
 	}
+
+	for (const filter of getStoryFiltersFromCode(code)) {
+		if (filter.optionsQueryId) {
+			ids.add(filter.optionsQueryId);
+		}
+	}
+
 	return ids;
 }
 
@@ -914,4 +1047,13 @@ export function splitCodeIntoSegments(code: string, parameters?: ResolvedStoryPa
 	}
 
 	return segments;
+}
+
+export function collectMapBlocks(segments: Segment[]): ParsedMapBlock[] {
+	return segments.flatMap((segment) => {
+		if (segment.type === 'map') {
+			return [segment.map];
+		}
+		return segment.type === 'grid' ? collectMapBlocks(segment.children) : [];
+	});
 }

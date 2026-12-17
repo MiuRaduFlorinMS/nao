@@ -1,5 +1,6 @@
 import {
 	canRoleSeeAdvancedSettings,
+	canRoleUseAdvancedContextExplorer,
 	type DatabaseContextAccess,
 	type DocsContextAccess,
 	type FilesContextAccess,
@@ -10,7 +11,7 @@ import {
 	type UserGroupFeature,
 	type UserGroupRowPolicies,
 } from '@nao/shared';
-import type { UserRole } from '@nao/shared/types';
+import type { SemanticLayerMode, UserRole } from '@nao/shared/types';
 
 import { env } from '../env';
 import { HandlerError } from '../utils/error';
@@ -27,11 +28,13 @@ export interface EffectiveUserGroupAccess {
 	features: UserGroupFeatureFlags;
 	toolCallDensityPolicy: ToolCallDensityPolicy;
 	canSeeAdvancedSettings: boolean;
+	canUseAdvancedContextExplorer: boolean;
 	databaseAccess: DatabaseContextAccess;
 	docsAccess: DocsContextAccess;
 	filesAccess: FilesContextAccess;
 	mcpAccess: McpAccess;
 	skillsAccess: SkillsAccess;
+	semanticLayerModeOverride: SemanticLayerMode | null;
 }
 
 export interface EffectiveUserGroupAccessForUserDetail extends EffectiveUserGroupAccess {
@@ -111,13 +114,21 @@ function featureLabel(feature: UserGroupFeature): string {
 			return 'Custom story creation';
 		case 'automationCreation':
 			return 'Automation creation';
+		case 'personalSkills':
+			return 'Personal skills';
+		case 'sqlEditor':
+			return 'The SQL editor';
 	}
 }
 
+/** A group grants a beta feature only while the instance has it turned on. */
 export function createUserGroupFeatureFlags(features: readonly UserGroupFeature[]): UserGroupFeatureFlags {
 	const effectiveFeatures = new Set(features);
 	return Object.fromEntries(
-		USER_GROUP_FEATURES.map((feature) => [feature, effectiveFeatures.has(feature)]),
+		USER_GROUP_FEATURES.map((feature) => [
+			feature,
+			effectiveFeatures.has(feature) && (INSTANCE_FEATURE_GATES[feature]?.() ?? true),
+		]),
 	) as UserGroupFeatureFlags;
 }
 
@@ -150,13 +161,19 @@ function formatEffectiveUserGroupAccess(
 		features: createUserGroupFeatureFlags(access.features),
 		toolCallDensityPolicy: access.toolCallDensityPolicy,
 		canSeeAdvancedSettings: canRoleSeeAdvancedSettings(role, access.showAllSettings),
+		canUseAdvancedContextExplorer: canRoleUseAdvancedContextExplorer(role, access.advancedContextExplorer),
 		databaseAccess: access.databaseAccess,
 		docsAccess: access.docsAccess,
 		filesAccess: access.filesAccess,
 		mcpAccess: access.mcpAccess,
 		skillsAccess: access.skillsAccess,
+		semanticLayerModeOverride: access.semanticLayerModeOverride,
 	};
 }
+
+const INSTANCE_FEATURE_GATES: Partial<Record<UserGroupFeature, () => boolean>> = {
+	sqlEditor: () => env.BETA_SQL_EDITOR_ENABLED,
+};
 
 interface AgentFeaturePolicy {
 	requiredTool?: string;
@@ -175,6 +192,14 @@ const AGENT_FEATURE_POLICIES: Record<UserGroupFeature, AgentFeaturePolicy> = {
 		isOffered: () => env.BETA_CUSTOM_STORIES_ENABLED,
 		restrictionMessage:
 			'Custom story creation is unavailable for this user in this project. Never create a story with format "custom" and do not suggest Custom story mode; build classic stories only. If asked, explain that their group does not grant custom stories.',
+	},
+	personalSkills: {
+		isOffered: () => false,
+		restrictionMessage: 'Personal skills are unavailable for this user in this project.',
+	},
+	sqlEditor: {
+		isOffered: () => false,
+		restrictionMessage: 'The SQL editor is unavailable for this user in this project.',
 	},
 	automationCreation: {
 		restrictionMessage:

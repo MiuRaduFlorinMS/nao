@@ -1,13 +1,14 @@
+import { APICallError, RetryError } from 'ai';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
 	executeQuery: vi.fn(),
 	extractToolCalls: vi.fn(() => []),
 	getAgentSettings: vi.fn(),
-	getAzureAccessTokenForUser: vi.fn(),
+	getDefaultChatModelForUser: vi.fn(),
 	getUserRoleInProject: vi.fn(),
 	getProjectRuntimeEnvVars: vi.fn(),
-	hasFeature: vi.fn(),
+	getWarehouseAccessTokenForUser: vi.fn(),
 	resolveProjectContextAccess: vi.fn(),
 	resolveSemanticLayerMode: vi.fn(),
 	retrieveProjectById: vi.fn(),
@@ -26,12 +27,8 @@ vi.mock('../../src/queries/project.queries', () => ({
 	getUserRoleInProject: mocks.getUserRoleInProject,
 	retrieveProjectById: mocks.retrieveProjectById,
 }));
-vi.mock('../../src/services/license.service', () => ({
-	hasFeature: mocks.hasFeature,
-	LICENSE_FEATURES: { sso: 'sso' },
-}));
-vi.mock('../../src/services/microsoft-auth.service', () => ({
-	getAzureAccessTokenForUser: mocks.getAzureAccessTokenForUser,
+vi.mock('../../src/services/warehouse-access-token.service', () => ({
+	getWarehouseAccessTokenForUser: mocks.getWarehouseAccessTokenForUser,
 }));
 vi.mock('../../src/services/project-runtime-env', () => ({
 	getProjectRuntimeEnvVars: mocks.getProjectRuntimeEnvVars,
@@ -41,6 +38,9 @@ vi.mock('../../src/services/semantic-layer.service', () => ({
 }));
 vi.mock('../../src/services/user-group-context-access.service', () => ({
 	resolveProjectContextAccess: mocks.resolveProjectContextAccess,
+}));
+vi.mock('../../src/services/user-group-llm-access.service', () => ({
+	getDefaultChatModelForUser: mocks.getDefaultChatModelForUser,
 }));
 vi.mock('../../src/services/test-agent.service', () => ({
 	TestAgentService: class TestAgentService {
@@ -66,6 +66,7 @@ describe('test routes', () => {
 			mcpAccess: { mode: 'all' },
 			userGroupFeatures: [],
 			userRulesGroupAccess: { enforced: true, groupNames: ['analysts'] },
+			semanticLayerModeOverride: null,
 		});
 		mocks.getUserRoleInProject.mockResolvedValue('user');
 		mocks.getAgentSettings.mockResolvedValue({ semanticLayer: { mode: 'exclusive' } });
@@ -74,8 +75,7 @@ describe('test routes', () => {
 			WAREHOUSE_HOST: 'warehouse.example.com',
 			WAREHOUSE_PASSWORD: 'encrypted-storage-secret',
 		});
-		mocks.hasFeature.mockResolvedValue(true);
-		mocks.getAzureAccessTokenForUser.mockResolvedValue('azure-access-token');
+		mocks.getWarehouseAccessTokenForUser.mockResolvedValue('warehouse-access-token');
 		mocks.executeQuery.mockResolvedValue({ data: [], columns: [] });
 		mocks.runTest.mockResolvedValue({
 			text: 'answer',
@@ -134,8 +134,7 @@ describe('test routes', () => {
 
 		expect(mocks.retrieveProjectById).toHaveBeenCalledWith('project-id');
 		expect(mocks.getProjectRuntimeEnvVars).toHaveBeenCalledWith('project-id');
-		expect(mocks.hasFeature).toHaveBeenCalledWith('sso');
-		expect(mocks.getAzureAccessTokenForUser).toHaveBeenCalledWith('user-id');
+		expect(mocks.getWarehouseAccessTokenForUser).toHaveBeenCalledWith('user-id', 'project-id');
 		expect(mocks.resolveProjectContextAccess).toHaveBeenCalledWith('project-id', 'user-id', '/project');
 		expect(mocks.executeQuery).toHaveBeenCalledWith(
 			{ sql_query: 'SELECT 1', database_id: 'warehouse' },
@@ -147,12 +146,13 @@ describe('test routes', () => {
 				supportsCustomCharts: false,
 				agentSettings: null,
 				semanticLayerMode: 'exclusive',
+				sqlQueryTag: null,
 				adminMode: false,
 				envVars: {
 					WAREHOUSE_HOST: 'warehouse.example.com',
 					WAREHOUSE_PASSWORD: 'encrypted-storage-secret',
 				},
-				azureAccessToken: 'azure-access-token',
+				warehouseAccessToken: 'warehouse-access-token',
 				warehouseTableAccess: { enforced: true },
 				warehouseRowSecurity: { enforced: false },
 				docsContextAccess: { enforced: false },
@@ -170,9 +170,13 @@ describe('test routes', () => {
 	it('keeps the reference SQL of users within the semantic layer mode of the project', async () => {
 		await runExpectedQuery();
 
-		expect(mocks.resolveSemanticLayerMode).toHaveBeenCalledWith('/project', {
-			semanticLayer: { mode: 'exclusive' },
-		});
+		expect(mocks.resolveSemanticLayerMode).toHaveBeenCalledWith(
+			'/project',
+			{
+				semanticLayer: { mode: 'exclusive' },
+			},
+			null,
+		);
 		expect(mocks.executeQuery).toHaveBeenCalledWith(
 			{ sql_query: 'SELECT 1', database_id: 'warehouse' },
 			expect.objectContaining({ semanticLayerMode: 'exclusive' }),
@@ -188,18 +192,6 @@ describe('test routes', () => {
 		expect(mocks.executeQuery).toHaveBeenCalledWith(
 			{ sql_query: 'SELECT 1', database_id: 'warehouse' },
 			expect.objectContaining({ semanticLayerMode: null }),
-		);
-	});
-
-	it('does not load Azure credentials without an SSO license', async () => {
-		mocks.hasFeature.mockResolvedValue(false);
-
-		await runExpectedQuery();
-
-		expect(mocks.getAzureAccessTokenForUser).not.toHaveBeenCalled();
-		expect(mocks.executeQuery).toHaveBeenCalledWith(
-			{ sql_query: 'SELECT 1', database_id: 'warehouse' },
-			expect.objectContaining({ azureAccessToken: null }),
 		);
 	});
 
@@ -235,6 +227,33 @@ describe('test routes', () => {
 		);
 	});
 
+	it('runs the default chat model of the user when the CLI sends no model', async () => {
+		mocks.getDefaultChatModelForUser.mockResolvedValue({ provider: 'openai', modelId: 'openai/gpt-5.2' });
+
+		const reply = await runExpectedQuery({ prompt: 'Question', model: undefined });
+
+		expect(mocks.getDefaultChatModelForUser).toHaveBeenCalledWith('project-id', 'user-id');
+		expect(mocks.runTest).toHaveBeenCalledWith(
+			'project-id',
+			'user-id',
+			'Question',
+			{ provider: 'openai', modelId: 'openai/gpt-5.2' },
+			undefined,
+		);
+		expect(reply.send).toHaveBeenCalledWith(
+			expect.objectContaining({ model: { provider: 'openai', modelId: 'openai/gpt-5.2' } }),
+		);
+	});
+
+	it('rejects a run without a model when the user has no default one', async () => {
+		mocks.getDefaultChatModelForUser.mockResolvedValue(null);
+
+		const reply = await runExpectedQuery({ prompt: 'Question', model: undefined });
+
+		expect(reply.status).toHaveBeenCalledWith(400);
+		expect(mocks.runTest).not.toHaveBeenCalled();
+	});
+
 	it('rejects a reasoning effort the model does not support', async () => {
 		const reply = await runExpectedQuery({
 			prompt: 'Question',
@@ -257,6 +276,36 @@ describe('test routes', () => {
 		await handler({ query: options.schema.querystring.parse({ provider: 'openai', modelId: 'gpt-5' }) }, reply);
 
 		expect(reply.send).toHaveBeenCalledWith({ reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'max'] });
+	});
+
+	const gatewayError = new APICallError({
+		message: 'Internal Server Error',
+		url: 'https://gateway.example.com/v1/responses',
+		requestBodyValues: {},
+		statusCode: 500,
+		responseBody: '{"error":"Invalid model name passed in model=gpt-4.1"}',
+	});
+
+	it.each([
+		['a provider error', gatewayError, 'Internal Server Error'],
+		[
+			'the last provider error of the retries',
+			new RetryError({
+				message: 'Failed after 3 attempts. Last error: Internal Server Error',
+				reason: 'maxRetriesExceeded',
+				errors: [gatewayError],
+			}),
+			'Failed after 3 attempts. Last error: Internal Server Error',
+		],
+	])('reports what the provider answered for %s', async (_case, error, message) => {
+		mocks.runTest.mockRejectedValue(error);
+
+		const reply = await runExpectedQuery({ prompt: 'Question' });
+
+		expect(reply.status).toHaveBeenCalledWith(500);
+		expect(reply.send).toHaveBeenCalledWith({
+			error: `${message} (500 {"error":"Invalid model name passed in model=gpt-4.1"})`,
+		});
 	});
 
 	it('rejects project viewers before running a test', async () => {

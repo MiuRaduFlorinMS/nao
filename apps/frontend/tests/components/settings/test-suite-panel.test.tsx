@@ -9,6 +9,7 @@ import { createTestQueryClient } from '../../helpers/query-client';
 import { openDropdownMenu } from '../../helpers/dropdown-menu';
 import type { TestRunSummary } from '@/components/settings/test-run-types';
 import type { TestFilters } from '@/components/settings/test-suite-filter-menu';
+import { buildRunQueue } from '@/components/settings/test-run-types';
 import { TestSuitePanel } from '@/components/settings/test-suite-panel';
 import { TooltipProvider } from '@/components/ui/tooltip';
 
@@ -20,6 +21,7 @@ vi.mock('@/main', () => ({
 			listTests: {
 				queryOptions: () => ({ queryKey: ['tests'], queryFn: mocks.listTests }),
 			},
+			listUpstreamRepos: { queryOptions: () => ({ queryKey: ['upstream-repos'], queryFn: () => [] }) },
 			getRun: {
 				queryOptions: (input: { runId: string }) => ({
 					queryKey: ['test-run', input.runId],
@@ -60,10 +62,18 @@ describe('TestSuitePanel', () => {
 			modelSummaries: [],
 			previousModelSummaries: [],
 			results: [
-				{ testPath: 'revenue.yml', testName: 'revenue', passed: true, message: 'match', errorMessage: null },
+				{
+					testPath: 'revenue.yml',
+					testName: 'revenue',
+					tags: [],
+					passed: true,
+					message: 'match',
+					errorMessage: null,
+				},
 				{
 					testPath: 'churn.yml',
 					testName: 'churn',
+					tags: [],
 					passed: false,
 					message: 'values differ',
 					errorMessage: null,
@@ -82,6 +92,43 @@ describe('TestSuitePanel', () => {
 		expect(screen.getByText('churn')).toBeTruthy();
 	});
 
+	it.each([
+		{ status: 'running', label: 'Queued' },
+		{ status: 'cancelled', label: 'Not run' },
+	])('lists the tests a $status run has not tried yet as $label', async ({ status, label }) => {
+		mocks.getRun.mockResolvedValue({
+			id: 'run-1',
+			status,
+			models: [{ provider: 'anthropic', modelId: 'claude-sonnet-5' }],
+			attempts: 1,
+			completedAttempts: 1,
+			totalAttempts: 2,
+			errorMessage: null,
+			comparison: null,
+			modelSummaries: [],
+			previousModelSummaries: [],
+			selection: ['revenue.yml', 'finance/margin.yml'],
+			results: [
+				{
+					testPath: 'revenue.yml',
+					testName: 'revenue',
+					tags: [],
+					passed: true,
+					message: 'match',
+					errorMessage: null,
+				},
+			],
+		});
+		renderPanel();
+
+		expect(
+			await screen.findByRole('button', {
+				name: new RegExp(`^${label}\\s*margin.*finance/margin\\.yml\\s*${label}$`),
+			}),
+		).toBeTruthy();
+		expect(filterLabels()).toEqual(['All2', 'Passed1', 'Failed0']);
+	});
+
 	it('ranks the models of a run and shows each test against each model', async () => {
 		mocks.getRun.mockResolvedValue(
 			multiModelRun([
@@ -95,11 +142,7 @@ describe('TestSuitePanel', () => {
 
 		const leaderboard = (await screen.findAllByRole('table'))[0];
 		const rows = within(leaderboard).getAllByRole('row') as HTMLTableRowElement[];
-		expect(rows.map((row) => row.cells[0].textContent)).toEqual([
-			'Model',
-			'claude-sonnet-5Most accurate',
-			'claude-haiku-5Best value',
-		]);
+		expect(rows.map((row) => row.cells[0].textContent)).toEqual(['Model', 'claude-sonnet-5MA', 'claude-haiku-5BV']);
 		expect(filterLabels()).toEqual(['All2', 'Passed1', 'Failed1', 'Models disagree1']);
 
 		fireEvent.click(screen.getByRole('radio', { name: /Models disagree/ }));
@@ -200,6 +243,33 @@ describe('TestSuitePanel', () => {
 		const runs = within(await screen.findByRole('navigation', { name: 'Test runs' }));
 		expect((await runs.findByText('All tests')).closest('button')?.textContent).toBe('All tests2/2main');
 		expect(runs.getByText('2 tests').closest('button')?.textContent).toBe('2 tests2/2main');
+	});
+
+	it('groups the running and queued runs above the recent ones, with the threads they use', async () => {
+		mocks.listTests.mockResolvedValue({
+			tests: [],
+			invalidFiles: [],
+			latestOutcomes: {},
+			settings: { errors: [] },
+		});
+		renderPanel({
+			selectedRunId: null,
+			runs: [
+				{ ...runSummary('run-queued', ['churn.yml']), status: 'queued', triggeredByName: 'Marie' },
+				{ ...runSummary('run-running', ['revenue.yml', 'churn.yml']), status: 'running', threads: 4 },
+				runSummary('run-done', ['revenue.yml']),
+			],
+		});
+
+		const runs = within(await screen.findByRole('navigation', { name: 'Test runs' }));
+		expect(runs.getByText('4/12 threads')).toBeTruthy();
+		expect(runs.getAllByRole('button').map((button) => button.textContent?.split('main')[0])).toEqual([
+			'2 tests100%',
+			'churnqueued #1',
+			'',
+			'revenue',
+		]);
+		expect(runs.getByText('Marie')).toBeTruthy();
 	});
 
 	it('narrows the tests to a tag and picks them for the next run', async () => {
@@ -371,6 +441,7 @@ function multiModelRun(results: [testPath: string, modelId: string, passed: bool
 			id: `result-${index}`,
 			testPath,
 			testName: testPath.replace('.yml', ''),
+			tags: [],
 			llmProvider: 'anthropic',
 			llmModelId: modelId,
 			contextVariant: 'production',
@@ -485,6 +556,7 @@ function renderPanel({
 				<TestSuitePanel
 					draft={null}
 					runs={runs}
+					runQueue={buildRunQueue(runs, 12)}
 					selectedRunId={selectedRunId}
 					selection={{
 						selectedPaths: new Set(),

@@ -1,23 +1,24 @@
 import { useQuery } from '@tanstack/react-query';
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
 import { ArrowRight, PlusIcon } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 
 import { SYSTEM_EXAMPLE_PROJECT_ID } from '@nao/shared';
 import type { UIMessage } from '@nao/backend/chat';
 import type { StoryItem } from '@/lib/stories-page';
 
 import { ChatInput } from '@/components/chat-input';
-import { ChatMessages } from '@/components/chat-messages/chat-messages';
 import { SavedPromptSuggestions } from '@/components/chat-saved-prompt-suggestions';
 import { MobileHeader } from '@/components/mobile-header';
 import { ProjectSwitcher } from '@/components/project-selector';
 import { StoryCard } from '@/components/stories-groups';
-import { ViewerHome } from '@/components/viewer-home';
+import { Spinner } from '@/components/ui/spinner';
+import { WrappedHomeBanner } from '@/wrapped/home-banner';
 import { useAgentContext, useAgentMessagesSelector } from '@/contexts/agent.provider';
 import { useIsDarkMode } from '@/contexts/theme.provider';
 import { useCloudSetupState } from '@/hooks/use-cloud-setup-state';
 import { useMultiProject } from '@/hooks/use-multi-project';
+import { useLastSeen } from '@/hooks/use-last-seen';
 import { useIsCloud } from '@/hooks/use-nao-mode';
 import { usePermissions } from '@/hooks/use-permissions';
 import { useProjectSwitch } from '@/hooks/use-project-switch';
@@ -26,6 +27,12 @@ import { useSession } from '@/lib/auth-client';
 import { buildStoryItems } from '@/lib/stories-page';
 import { capitalize, cn } from '@/lib/utils';
 import { trpc } from '@/main';
+
+const ChatMessages = lazy(() =>
+	import('@/components/chat-messages/chat-messages').then((module) => ({ default: module.ChatMessages })),
+);
+
+const ViewerHome = lazy(() => import('@/components/viewer-home').then((module) => ({ default: module.ViewerHome })));
 
 export const Route = createFileRoute('/_sidebar-layout/_chat-layout/')({
 	validateSearch: (search: Record<string, unknown>): { admin?: boolean; example?: boolean } => ({
@@ -38,7 +45,17 @@ export const Route = createFileRoute('/_sidebar-layout/_chat-layout/')({
 function RouteComponent() {
 	const { isViewer } = usePermissions();
 	if (isViewer) {
-		return <ViewerHome />;
+		return (
+			<Suspense
+				fallback={
+					<div className='flex flex-1 items-center justify-center'>
+						<Spinner />
+					</div>
+				}
+			>
+				<ViewerHome />
+			</Suspense>
+		);
 	}
 	return <HomePage />;
 }
@@ -93,7 +110,49 @@ function HomePage() {
 	});
 	const storiesGridRef = useRef<HTMLDivElement>(null);
 	const [storyCols, setStoryCols] = useState(STORY_CARD_MAX_COLS);
-	const storyCount = (stories.data?.length ?? 0) + (sharedStories.data?.length ?? 0);
+	const folderItemMap = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const item of folderItems.data ?? []) {
+			map.set(item.storyId, item.folderId);
+		}
+		return map;
+	}, [folderItems.data]);
+	const areStoriesLoaded =
+		stories.isSuccess &&
+		sharedStories.isSuccess &&
+		(!hasProject || [favorites, folderItems, folderTree].every((query) => query.isSuccess || query.isError));
+	const loadedRecentStories = useMemo(() => {
+		if (!areStoriesLoaded) {
+			return undefined;
+		}
+		const items = buildStoryItems({
+			userStories: stories.data,
+			sharedStories: sharedStories.data,
+			currentUserName: session?.user?.name ?? username ?? '',
+			favoriteStoryIds: favorites.data?.storyIds,
+			folderItemMap,
+			folders: folderTree.data ?? [],
+		});
+		return {
+			items: rankRecentStories(items).slice(0, STORY_CARD_MAX_COLS),
+			count: stories.data.length + sharedStories.data.length,
+		};
+	}, [
+		areStoriesLoaded,
+		stories.data,
+		sharedStories.data,
+		session?.user?.name,
+		username,
+		favorites.data,
+		folderItemMap,
+		folderTree.data,
+	]);
+	const recentStories = useLastSeen(
+		'home-stories',
+		JSON.stringify([session?.user?.id, storiesProjectId]),
+		loadedRecentStories,
+	);
+	const storyCount = recentStories?.count ?? 0;
 	const hasStories = storyCount > 0;
 	useResizeObserver(
 		storiesGridRef,
@@ -102,41 +161,7 @@ function HomePage() {
 		},
 		[hasStories],
 	);
-	const folderItemMap = useMemo(() => {
-		const map = new Map<string, string>();
-		for (const item of folderItems.data ?? []) {
-			map.set(item.storyId, item.folderId);
-		}
-		return map;
-	}, [folderItems.data]);
-	const latestStoryItems = useMemo(() => {
-		const items = buildStoryItems({
-			userStories: stories.data ?? [],
-			sharedStories: sharedStories.data ?? [],
-			currentUserName: session?.user?.name ?? username ?? '',
-			favoriteStoryIds: favorites.data?.storyIds,
-			folderItemMap,
-			folders: folderTree.data ?? [],
-		});
-		return [...items]
-			.sort((a, b) => {
-				const rankDiff = storyPriorityRank(a) - storyPriorityRank(b);
-				if (rankDiff !== 0) {
-					return rankDiff;
-				}
-				return b.createdAt.getTime() - a.createdAt.getTime();
-			})
-			.slice(0, storyCols);
-	}, [
-		stories.data,
-		sharedStories.data,
-		session?.user?.name,
-		storyCols,
-		username,
-		favorites.data,
-		folderItemMap,
-		folderTree.data,
-	]);
+	const latestStoryItems = useMemo(() => recentStories?.items.slice(0, storyCols) ?? [], [recentStories, storyCols]);
 	const storyGroups = useMemo(() => buildStoryGroups(latestStoryItems), [latestStoryItems]);
 	const hasMoreStories = storyCount > storyCols;
 	const storiesGrid =
@@ -197,7 +222,15 @@ function HomePage() {
 				)}
 			{!isEmptyState ? (
 				<>
-					<ChatMessages />
+					<Suspense
+						fallback={
+							<div className='flex flex-1 items-center justify-center'>
+								<Spinner />
+							</div>
+						}
+					>
+						<ChatMessages />
+					</Suspense>
 					<ChatInput />
 				</>
 			) : (
@@ -241,6 +274,7 @@ function HomePage() {
 							</div>
 						) : (
 							<>
+								<WrappedHomeBanner className='relative z-20 mb-8' />
 								<div className='font-borna relative z-10 text-xl md:text-3xl tracking-tight text-center px-6 mb-6'>
 									{stateTitle}
 								</div>
@@ -312,6 +346,16 @@ const STORY_CARD_GAP = 20;
 const STORY_CARD_MAX_COLS = 3;
 
 type StoryGroup = { key: 'favorites' | 'pinned' | 'latest'; label: string; items: StoryItem[] };
+
+function rankRecentStories(items: StoryItem[]): StoryItem[] {
+	return [...items].sort((a, b) => {
+		const rankDiff = storyPriorityRank(a) - storyPriorityRank(b);
+		if (rankDiff !== 0) {
+			return rankDiff;
+		}
+		return b.createdAt.getTime() - a.createdAt.getTime();
+	});
+}
 
 function storyPriorityRank(item: StoryItem): number {
 	if (item.isFavorited) {

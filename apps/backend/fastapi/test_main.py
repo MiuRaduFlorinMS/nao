@@ -1,11 +1,14 @@
 import json
+import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import duckdb
 import main
+import nao_core
 import pytest
 import yaml
 from api_models import EnforcedTableAccess
@@ -16,20 +19,18 @@ from pydantic import ValidationError
 INTERNAL_SECRET = "test-internal-secret-at-least-20-characters"
 INTERNAL_HEADERS = {"X-Nao-Internal-Secret": INTERNAL_SECRET}
 UNENFORCED_TABLE_ACCESS = {"enforced": False}
+UNENFORCED_COLUMN_SECURITY = {"enforced": False}
 UNENFORCED_ROW_SECURITY = {"enforced": False}
 
 
 class TestClient(FastApiTestClient):
     def request(self, method, url, **kwargs):
         request_json = kwargs.get("json")
-        if (
-            url in {"/execute_sql", "/validate_sql"}
-            and isinstance(request_json, dict)
-            and "row_security" not in request_json
-        ):
+        if url in {"/execute_sql", "/validate_sql", "/dbt_charts/render"} and isinstance(request_json, dict):
             kwargs["json"] = {
-                **request_json,
+                "column_security": UNENFORCED_COLUMN_SECURITY,
                 "row_security": UNENFORCED_ROW_SECURITY,
+                **request_json,
             }
         return super().request(method, url, **kwargs)
 
@@ -247,11 +248,27 @@ def test_sql_endpoint_rejects_missing_null_or_malformed_row_security(
         "sql": "SELECT 1",
         "nao_project_folder": duckdb_project_folder,
         "table_access": UNENFORCED_TABLE_ACCESS,
+        "column_security": UNENFORCED_COLUMN_SECURITY,
     }
     if row_security != "missing":
         request["row_security"] = row_security
 
     response = FastApiTestClient(app, headers=INTERNAL_HEADERS).post(endpoint, json=request)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("endpoint", ["/execute_sql", "/validate_sql"])
+def test_sql_endpoint_rejects_missing_column_security(duckdb_project_folder, endpoint):
+    response = FastApiTestClient(app, headers=INTERNAL_HEADERS).post(
+        endpoint,
+        json={
+            "sql": "SELECT 1",
+            "nao_project_folder": duckdb_project_folder,
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "row_security": UNENFORCED_ROW_SECURITY,
+        },
+    )
 
     assert response.status_code == 422
 
@@ -322,6 +339,7 @@ def test_sql_endpoint_rejects_malformed_row_security_tables(
             "sql": "SELECT 1",
             "nao_project_folder": duckdb_project_folder,
             "table_access": UNENFORCED_TABLE_ACCESS,
+            "column_security": UNENFORCED_COLUMN_SECURITY,
             "row_security": {"enforced": True, "tables": [table]},
         },
     )
@@ -340,6 +358,7 @@ def test_sql_endpoint_allows_empty_enforced_row_security_tables(
             "sql": "SELECT 1",
             "nao_project_folder": duckdb_project_folder,
             "table_access": UNENFORCED_TABLE_ACCESS,
+            "column_security": UNENFORCED_COLUMN_SECURITY,
             "row_security": {"enforced": True, "tables": []},
         },
     )
@@ -664,7 +683,7 @@ def test_table_access_is_scoped_per_connection_sharing_database_name(shared_data
     denied = client.post("/execute_sql", json={**request, "database_id": "shop_b_ro"})
 
     assert allowed.status_code == 200, allowed.text
-    assert denied.status_code == 400
+    assert denied.status_code == 403
     assert "Denied table(s): main.orders" in denied.json()["detail"]
 
 
@@ -772,7 +791,7 @@ def test_table_access_is_filtered_to_active_database_folder(
     }
 
     denied = client.post("/execute_sql", json=request)
-    assert denied.status_code == 400
+    assert denied.status_code == 403
     assert "main.users" in denied.json()["detail"]
 
     request["table_access"]["tables"][0]["database"] = "test"
@@ -840,6 +859,100 @@ def test_validate_sql_reuses_guards_without_executing(
 
 
 @pytest.mark.parametrize("endpoint", ["/execute_sql", "/validate_sql"])
+def test_column_security_rejects_denied_column_for_execute_and_validate(
+    duckdb_project_with_excluded_columns,
+    endpoint,
+):
+    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+        endpoint,
+        json={
+            "sql": "SELECT email FROM users",
+            "nao_project_folder": duckdb_project_with_excluded_columns,
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "column_security": {
+                "enforced": True,
+                "tables": [
+                    {
+                        "database_type": "duckdb",
+                        "database": "test",
+                        "schema": "main",
+                        "table": "users",
+                        "restricted_columns": ["email"],
+                        "access": "restricted",
+                        "denied_columns": ["email"],
+                    }
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert "main.users.email" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("endpoint", ["/execute_sql", "/validate_sql"])
+def test_column_security_does_not_enable_static_exclusions(
+    duckdb_project_with_excluded_columns,
+    endpoint,
+):
+    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+        endpoint,
+        json={
+            "sql": "SELECT email FROM users",
+            "nao_project_folder": duckdb_project_with_excluded_columns,
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "column_security": {
+                "enforced": True,
+                "tables": [
+                    {
+                        "database_type": "duckdb",
+                        "database": "test",
+                        "schema": "main",
+                        "table": "users",
+                        "restricted_columns": ["email"],
+                        "access": "full",
+                    }
+                ],
+            },
+            "row_security": {"enforced": False},
+            "enforce_excluded_columns": False,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+
+
+def test_column_security_rejects_duplicate_active_table_policies(
+    duckdb_project_with_excluded_columns,
+):
+    table = {
+        "database_type": "duckdb",
+        "database": "test",
+        "schema": "main",
+        "table": "users",
+        "restricted_columns": ["email"],
+    }
+    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+        "/validate_sql",
+        json={
+            "sql": "SELECT id FROM users",
+            "nao_project_folder": duckdb_project_with_excluded_columns,
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "column_security": {
+                "enforced": True,
+                "tables": [
+                    {**table, "access": "full"},
+                    {**table, "access": "restricted", "denied_columns": ["email"]},
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert "Duplicate column security policy" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("endpoint", ["/execute_sql", "/validate_sql"])
 def test_motherduck_excluded_columns_apply_to_execute_and_validate(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -856,6 +969,9 @@ def test_motherduck_excluded_columns_apply_to_execute_and_validate(
 
         def column_matches_pattern(self, schema: str, table: str, column: str) -> bool:
             return column != "email"
+
+        def requires_user_access_token(self) -> bool:
+            return False
 
         def execute_sql(self, sql: str):
             assert sql == "SELECT 1 AS value"
@@ -901,8 +1017,113 @@ def test_motherduck_excluded_columns_apply_to_execute_and_validate(
         endpoint,
         json={**base_request, "sql": "SELECT * FROM users"},
     )
-    assert guarded.status_code == 400
+    assert guarded.status_code == (403 if endpoint == "/execute_sql" else 400)
     assert "main.users.email" in guarded.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "query_tag", "executed_sql"),
+    [
+        ("SELECT 1", None, "SELECT 1"),
+        ("SELECT 1", {"comment": "nao user=ada"}, "/* nao user=ada */\nSELECT 1"),
+        ("SELECT 1", {"comment": "nao user=ada", "position": "end"}, "SELECT 1\n/* nao user=ada */"),
+        ("SELECT 1;\n", {"comment": "nao user=ada", "position": "end"}, "SELECT 1\n/* nao user=ada */;"),
+        (
+            "SELECT 1",
+            {"comment": "nao */ DROP TABLE users; /* !50000 x"},
+            "/* nao * / DROP TABLE users; / * !50000 x */\nSELECT 1",
+        ),
+    ],
+)
+def test_execute_sql_tags_the_query_sent_to_the_warehouse(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sql: str,
+    query_tag: dict | None,
+    executed_sql: str,
+):
+    executed: list[str] = []
+
+    class DatabaseConfig:
+        name = "warehouse"
+        type = "duckdb"
+        allow_listed_only = False
+
+        def get_database_name(self) -> str:
+            return "warehouse"
+
+        def requires_user_access_token(self) -> bool:
+            return False
+
+        def execute_sql(self, sql: str):
+            executed.append(sql)
+            return main.pd.DataFrame({"value": [1]})
+
+    config = SimpleNamespace(databases=[DatabaseConfig()])
+    monkeypatch.setattr(main.NaoConfig, "try_load", staticmethod(lambda *args, **kwargs: config))
+
+    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+        "/execute_sql",
+        json={
+            "sql": sql,
+            "nao_project_folder": str(tmp_path),
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            **({"query_tag": query_tag} if query_tag else {}),
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert executed == [executed_sql]
+
+
+@pytest.mark.parametrize("execution_path", ["user_token", "guarded_connection"])
+def test_execute_sql_tags_the_validated_query_on_every_execution_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    execution_path: str,
+):
+    executed: list[str] = []
+    result = main.pd.DataFrame({"value": [1]})
+
+    class DatabaseConfig:
+        name = "warehouse"
+        type = "duckdb"
+        allow_listed_only = True
+
+        def get_database_name(self) -> str:
+            return "warehouse"
+
+        def requires_user_access_token(self) -> bool:
+            return execution_path == "user_token"
+
+        def connect(self):
+            return SimpleNamespace(disconnect=lambda: None)
+
+        def execute_sql(self, sql: str, conn=None):
+            executed.append(sql)
+            return result
+
+        def execute_sql_with_token(self, sql: str, access_token: str):
+            executed.append(sql)
+            return result
+
+    config = SimpleNamespace(databases=[DatabaseConfig()])
+    monkeypatch.setattr(main.NaoConfig, "try_load", staticmethod(lambda *args, **kwargs: config))
+    monkeypatch.setattr(main, "_validate_sql", lambda *args, **kwargs: "SELECT 1 AS validated")
+
+    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+        "/execute_sql",
+        json={
+            "sql": "SELECT 1",
+            "nao_project_folder": str(tmp_path),
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "user_access_token": "token",
+            "query_tag": {"comment": "nao"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert executed == ["/* nao */\nSELECT 1 AS validated"]
 
 
 def test_execute_sql_serializes_every_column_type(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -928,6 +1149,9 @@ def test_execute_sql_serializes_every_column_type(monkeypatch: pytest.MonkeyPatc
 
         def get_database_name(self) -> str:
             return "warehouse"
+
+        def requires_user_access_token(self) -> bool:
+            return False
 
         def execute_sql(self, sql: str):
             return result
@@ -1009,7 +1233,7 @@ def test_execute_sql_blocks_star_with_excluded_columns(
         },
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 403
     assert response.json()["detail"] == (
         "Query blocked because SELECT * would include excluded column(s): main.users.email. "
         "Use SELECT * EXCLUDE (email) to exclude them."
@@ -1031,7 +1255,7 @@ def test_execute_sql_blocks_explicit_excluded_column(
         },
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 403
     assert "main.users.email" in response.json()["detail"]
 
 
@@ -1097,49 +1321,61 @@ def test_execute_sql_blocks_table_missing_from_synced_context(
         },
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 403
     detail = response.json()["detail"]
     assert "allow_listed_only is enabled" in detail
     assert "Unlisted table(s): main.users" in detail
     assert "Only synced context tables are allowed - list/read context to see them." in detail
 
 
-def test_azure_entra_tableless_query_does_not_require_sync_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    class AzureDatabaseConfig:
-        name = "test-redshift"
-        type = "redshift"
-        auth_mode = SimpleNamespace(value="azure_entra_id")
-        user = None
-        password = None
-        allow_listed_only = True
-        exclude_columns = ["*.secret"]
+class UserTokenDatabaseConfig:
+    name = "test-warehouse"
+    type = "snowflake"
+    allow_listed_only = True
+    exclude_columns = ["*.secret"]
 
-        def get_database_name(self) -> str:
-            return "analytics"
+    def get_database_name(self) -> str:
+        return "analytics"
 
-        def execute_sql_with_token(self, sql: str, access_token: str):
-            assert sql == "SELECT 1 AS value"
-            assert access_token == "token"
-            return main.pd.DataFrame([{"value": 1}])
+    def requires_user_access_token(self) -> bool:
+        return True
 
-    config = SimpleNamespace(databases=[AzureDatabaseConfig()])
+    def has_sync_credentials(self) -> bool:
+        return False
+
+    def execute_sql(self, sql: str):
+        raise AssertionError("queries must run with the user access token")
+
+    def execute_sql_with_token(self, sql: str, access_token: str):
+        assert sql == "SELECT 1 AS value"
+        assert access_token == "token"
+        return main.pd.DataFrame([{"value": 1}])
+
+
+@pytest.fixture
+def user_token_database(monkeypatch: pytest.MonkeyPatch):
+    config = SimpleNamespace(databases=[UserTokenDatabaseConfig()])
     monkeypatch.setattr(
         main.NaoConfig,
         "try_load",
         staticmethod(lambda *args, **kwargs: config),
     )
 
-    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+
+def post_user_token_query(sql: str, **extra):
+    return TestClient(app, headers=INTERNAL_HEADERS).post(
         "/execute_sql",
         json={
-            "sql": "SELECT 1 AS value",
+            "sql": sql,
             "nao_project_folder": "/unused",
             "table_access": UNENFORCED_TABLE_ACCESS,
-            "azure_access_token": "token",
+            **extra,
         },
     )
+
+
+def test_user_token_tableless_query_does_not_require_sync_credentials(user_token_database):
+    response = post_user_token_query("SELECT 1 AS value", user_access_token="token")
 
     assert response.status_code == 200
     assert_sql_result(
@@ -1148,6 +1384,22 @@ def test_azure_entra_tableless_query_does_not_require_sync_credentials(
         columns=["value"],
         expected_data=[{"value": 1}],
     )
+
+
+@pytest.mark.parametrize(
+    ("sql", "extra", "expected_detail"),
+    [
+        ("SELECT 1 AS value", {}, "nao has no access token for them"),
+        ("SELECT * FROM users", {"user_access_token": "token"}, "require sync credentials"),
+    ],
+)
+def test_user_token_database_rejects_queries_it_cannot_run_safely(
+    user_token_database, sql: str, extra: dict, expected_detail: str
+):
+    response = post_user_token_query(sql, **extra)
+
+    assert response.status_code == 400
+    assert expected_detail in response.json()["detail"]
 
 
 def test_execute_sql_with_cte_duckdb(duckdb_project_folder):
@@ -1458,3 +1710,481 @@ def test_describe_semantic_layer_without_semantic_layer(duckdb_project_folder):
 
     assert response.status_code == 400
     assert "semantic_layer" in response.json()["detail"]
+
+
+USERS_BOARD = """
+queries:
+  users: SELECT {columns} FROM users
+charts:
+  users:
+    type: table
+    query: users
+rows: [users]
+"""
+
+
+def render_users_board(project_folder: str, columns: str):
+    pytest.importorskip("dbt_charts")
+    return TestClient(app, headers=INTERNAL_HEADERS).post(
+        "/dbt_charts/render",
+        json={
+            "board": USERS_BOARD.format(columns=columns),
+            "format": "text",
+            "nao_project_folder": project_folder,
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "enforce_excluded_columns": True,
+        },
+    )
+
+
+def test_dbt_charts_board_runs_its_queries_on_the_project_database(duckdb_project_with_excluded_columns):
+    response = render_users_board(duckdb_project_with_excluded_columns, "id, name")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["errors"] == []
+    assert "Alice" in response.json()["output"]
+
+
+def test_dbt_charts_board_queries_go_through_the_sql_guards(duckdb_project_with_excluded_columns):
+    response = render_users_board(duckdb_project_with_excluded_columns, "email")
+
+    assert response.status_code == 200, response.text
+    assert "excluded column(s): main.users.email" in " ".join(response.json()["errors"])
+    assert "alice@example.com" not in response.json()["output"]
+
+
+def test_dbt_charts_board_file_is_listed_and_renders_from_its_path(duckdb_project_with_excluded_columns):
+    pytest.importorskip("dbt_charts")
+    board_file = Path(duckdb_project_with_excluded_columns) / "repos" / "shop" / "charts" / "users.yml"
+    board_file.parent.mkdir(parents=True)
+    board_file.write_text("title: Users\n" + USERS_BOARD.format(columns="id, name"))
+    client = TestClient(app, headers=INTERNAL_HEADERS)
+
+    listed = client.post("/dbt_charts/boards", json={"nao_project_folder": duckdb_project_with_excluded_columns})
+    rendered = client.post(
+        "/dbt_charts/render",
+        json={
+            "path": "repos/shop/charts/users.yml",
+            "format": "text",
+            "nao_project_folder": duckdb_project_with_excluded_columns,
+            "table_access": UNENFORCED_TABLE_ACCESS,
+        },
+    )
+
+    assert listed.status_code == 200, listed.text
+    assert [(board["path"], board["title"], board["chart_types"]) for board in listed.json()["boards"]] == [
+        ("repos/shop/charts/users.yml", "Users", ["table"])
+    ]
+    assert rendered.status_code == 200, rendered.text
+    assert rendered.json()["errors"] == []
+    assert "Alice" in rendered.json()["output"]
+
+
+def test_dbt_charts_board_query_carries_the_tag_of_its_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    pytest.importorskip("dbt_charts")
+    executed: list[str] = []
+
+    class DatabaseConfig:
+        name = "warehouse"
+        type = "duckdb"
+        allow_listed_only = False
+
+        def get_database_name(self) -> str:
+            return "warehouse"
+
+        def requires_user_access_token(self) -> bool:
+            return False
+
+        def execute_sql(self, sql: str):
+            executed.append(sql)
+            return main.pd.DataFrame({"id": [1]})
+
+    config = SimpleNamespace(databases=[DatabaseConfig()])
+    monkeypatch.setattr(main.NaoConfig, "try_load", staticmethod(lambda *args, **kwargs: config))
+
+    response = TestClient(app, headers=INTERNAL_HEADERS).post(
+        "/dbt_charts/render",
+        json={
+            "board": USERS_BOARD.format(columns="id"),
+            "format": "text",
+            "nao_project_folder": str(tmp_path),
+            "table_access": UNENFORCED_TABLE_ACCESS,
+            "query_tag": {"comment": "nao"},
+            "query_tags": {"warehouse": {"comment": "nao warehouse"}, "lake": {"comment": "nao lake"}},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert [sql.splitlines()[0] for sql in executed] == ["/* nao warehouse */"]
+
+
+def test_dbt_charts_routes_say_when_the_extra_is_not_installed(monkeypatch):
+    monkeypatch.delattr(nao_core, "dbt_charts", raising=False)
+    monkeypatch.setitem(sys.modules, "nao_core.dbt_charts", None)
+
+    response = TestClient(app, headers=INTERNAL_HEADERS).get("/dbt_charts/skills/chart")
+
+    assert response.status_code == 501
+    assert "nao-core[dbt-charts]" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(("name", "status_code"), [("chart", 200), ("not-a-skill", 404)])
+def test_dbt_charts_skill_is_read_from_the_installed_package(name: str, status_code: int):
+    pytest.importorskip("dbt_charts")
+
+    response = TestClient(app, headers=INTERNAL_HEADERS).get(f"/dbt_charts/skills/{name}")
+
+    assert response.status_code == status_code
+
+
+def test_execute_sql_pools_remote_connections_and_reconnects_once_on_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from typing import Literal
+
+    from nao_core.config.databases.base import DatabaseConfig, TabularResult
+
+    connect_calls = 0
+    disconnect_calls = 0
+    fail_first_reused = True
+
+    class FakeRemoteDb(DatabaseConfig):
+        type: Literal["postgres"] = "postgres"
+        host: str = "db.internal"
+
+        @classmethod
+        def promptConfig(cls):
+            raise NotImplementedError
+
+        def get_database_name(self) -> str:
+            return "analytics"
+
+        def connect(self):
+            nonlocal connect_calls
+            connect_calls += 1
+
+            def _disconnect():
+                nonlocal disconnect_calls
+                disconnect_calls += 1
+
+            return SimpleNamespace(id=connect_calls, disconnect=_disconnect)
+
+        def execute_sql_tabular(self, sql: str, conn=None):
+            nonlocal fail_first_reused
+            if conn is not None and conn.id == 1 and fail_first_reused and "retry_me" in sql:
+                fail_first_reused = False
+                raise ConnectionError("server closed the connection unexpectedly")
+            return TabularResult(columns=["conn_id"], rows=[(conn.id if conn else 0,)])
+
+    config = SimpleNamespace(databases=[FakeRemoteDb(name="remote_pg")])
+    (tmp_path / "nao_config.yaml").write_text("project_name: pool-test\n")
+    monkeypatch.setattr(main.NaoConfig, "try_load", staticmethod(lambda *args, **kwargs: config))
+    main.clear_runtime_caches()
+
+    try:
+        with TestClient(app, headers=INTERNAL_HEADERS) as client:
+            r1 = client.post(
+                "/execute_sql",
+                json={
+                    "sql": "SELECT 1",
+                    "nao_project_folder": str(tmp_path),
+                    "table_access": UNENFORCED_TABLE_ACCESS,
+                },
+            )
+            r2 = client.post(
+                "/execute_sql",
+                json={
+                    "sql": "SELECT 2",
+                    "nao_project_folder": str(tmp_path),
+                    "table_access": UNENFORCED_TABLE_ACCESS,
+                },
+            )
+            r3 = client.post(
+                "/execute_sql",
+                json={
+                    "sql": "SELECT 3 -- retry_me",
+                    "nao_project_folder": str(tmp_path),
+                    "table_access": UNENFORCED_TABLE_ACCESS,
+                },
+            )
+
+        assert r1.status_code == 200 and r1.json()["data"] == [{"conn_id": 1}]
+        assert r2.status_code == 200 and r2.json()["data"] == [{"conn_id": 1}]
+        assert r3.status_code == 200 and r3.json()["data"] == [{"conn_id": 2}]
+        assert connect_calls == 2
+        assert disconnect_calls == 2
+    finally:
+        main.clear_runtime_caches()
+
+
+def test_project_config_cache_reuses_and_invalidates_on_file_edit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    cfg = tmp_path / "nao_config.yaml"
+    cfg.write_text("project_name: v1\n")
+    load_calls = 0
+    original_try_load = main.NaoConfig.try_load
+
+    def counting_try_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return original_try_load(*args, **kwargs)
+
+    monkeypatch.setattr(main.NaoConfig, "try_load", staticmethod(counting_try_load))
+    main.clear_runtime_caches()
+
+    first = main._load_project_config(tmp_path, None)
+    second = main._load_project_config(tmp_path, None)
+    assert first is second
+    assert first.project_name == "v1"
+    assert load_calls == 1
+
+    cfg.write_text("project_name: v2-updated\n")
+    third = main._load_project_config(tmp_path, None)
+    assert third is not first
+    assert third.project_name == "v2-updated"
+    assert load_calls == 2
+
+
+def _pooled_fake_db(executed: list[tuple[int, str]], failures: set[int]):
+    from typing import Literal
+
+    from nao_core.config.databases.base import DatabaseConfig, TabularResult
+
+    connections = iter(range(1, 100))
+
+    class PooledFakeDb(DatabaseConfig):
+        type: Literal["postgres"] = "postgres"
+        host: str = "db.internal"
+
+        @classmethod
+        def promptConfig(cls):
+            raise NotImplementedError
+
+        def get_database_name(self) -> str:
+            return "analytics"
+
+        def connect(self):
+            return SimpleNamespace(id=next(connections), disconnect=lambda: None)
+
+        def execute_sql_tabular(self, sql: str, conn=None):
+            executed.append((conn.id, sql))
+            if conn.id in failures:
+                failures.discard(conn.id)
+                raise ConnectionError("server closed the connection unexpectedly")
+            return TabularResult(columns=["conn_id"], rows=[(conn.id,)])
+
+    return PooledFakeDb(name="remote_pg")
+
+
+def _seed_pool(db_config) -> None:
+    conn, _, created_at, pool_key = main._CONNECTION_POOL.checkout(db_config)
+    main._CONNECTION_POOL.checkin(pool_key, conn, created_at=created_at, healthy=True)
+
+
+@pytest.mark.parametrize(
+    ("sql", "second_connection_id"),
+    [
+        ("SELECT 1", 1),
+        ("SELECT set_config('search_path', 'other', false)", 2),
+        ("SELECT nextval('event_ids')", 2),
+        ("SELECT event_ids.nextval", 2),
+        ("INSERT INTO events VALUES (1)", 2),
+    ],
+)
+def test_pool_reuses_only_connections_that_ran_a_stateless_read(sql: str, second_connection_id: int):
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures=set())
+    main.clear_runtime_caches()
+    try:
+        main._execute_sql_unguarded_pooled(db_config, sql, prefer_tabular=True)
+        main._execute_sql_unguarded_pooled(db_config, "SELECT 2", prefer_tabular=True)
+    finally:
+        main.clear_runtime_caches()
+
+    assert [connection_id for connection_id, _ in executed] == [1, second_connection_id]
+
+
+@pytest.mark.parametrize(
+    ("sql", "replayed"),
+    [("SELECT 2", True), ("SELECT nextval('event_ids')", False), ("INSERT INTO events VALUES (1)", False)],
+)
+def test_pool_replays_only_stateless_reads_after_a_dead_connection(sql: str, replayed: bool):
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures={1})
+    main.clear_runtime_caches()
+    try:
+        _seed_pool(db_config)
+        if replayed:
+            main._execute_sql_unguarded_pooled(db_config, sql, prefer_tabular=True)
+        else:
+            with pytest.raises(ConnectionError):
+                main._execute_sql_unguarded_pooled(db_config, sql, prefer_tabular=True)
+    finally:
+        main.clear_runtime_caches()
+
+    assert executed == ([(1, sql), (2, sql)] if replayed else [(1, sql)])
+
+
+def test_pool_reconnects_when_a_guard_fails_on_a_dead_connection():
+    from nao_core.config.databases.allow_listed_only_guard import AllowListedOnlyGuardError
+
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures=set())
+    main.clear_runtime_caches()
+
+    def validate_then_execute(conn):
+        if conn.id == 1:
+            raise AllowListedOnlyGuardError("live schemas could not be listed") from ConnectionError("closed")
+        return db_config.execute_sql_tabular("INSERT INTO events VALUES (1)", conn=conn)
+
+    try:
+        _seed_pool(db_config)
+        result = main._run_on_pooled_connection(db_config, "INSERT INTO events VALUES (1)", validate_then_execute)
+    finally:
+        main.clear_runtime_caches()
+
+    assert result.rows == [(2,)]
+
+
+@pytest.mark.parametrize(
+    ("database_type", "sql"),
+    [
+        ("mssql", "SELECT * FROM t WITH (TABLOCKX, HOLDLOCK)"),
+        ("postgres", "SELECT * FROM t FOR UPDATE"),
+        ("mysql", "SELECT @v := secret_col FROM t"),
+        ("mysql", "SELECT a FROM t /*! INTO @v */"),
+        ("mysql", "SELECT 1 /*!, GET_LOCK('x', 0) */"),
+        ("starrocks", "SELECT @v"),
+        ("mysql", "SELECT @@session.sql_mode"),
+    ],
+)
+def test_locks_and_session_variables_are_not_stateless_reads(database_type: str, sql: str):
+    assert main._is_stateless_read("SELECT a FROM t", SimpleNamespace(type=database_type))
+    assert not main._is_stateless_read(sql, SimpleNamespace(type=database_type))
+
+
+@pytest.mark.parametrize(("autocommit", "rolled_back"), [(False, True), (True, False)])
+def test_pool_rolls_back_the_open_transaction_of_a_returned_connection(autocommit: bool, rolled_back: bool):
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures=set())
+    driver_connection = SimpleNamespace(autocommit=autocommit, rollback=Mock())
+    main.clear_runtime_caches()
+    try:
+        _, _, created_at, pool_key = main._CONNECTION_POOL.checkout(db_config)
+        conn = SimpleNamespace(con=driver_connection, disconnect=lambda: None)
+        main._CONNECTION_POOL.checkin(pool_key, conn, created_at=created_at, healthy=True)
+        reused, was_reused, _, _ = main._CONNECTION_POOL.checkout(db_config)
+    finally:
+        main.clear_runtime_caches()
+
+    assert was_reused and reused is conn
+    assert driver_connection.rollback.called == rolled_back
+
+
+def test_pool_closes_a_connection_whose_transaction_cannot_be_rolled_back():
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures=set())
+    disconnect = Mock()
+    main.clear_runtime_caches()
+    try:
+        _, _, created_at, pool_key = main._CONNECTION_POOL.checkout(db_config)
+        driver_connection = SimpleNamespace(autocommit=False, rollback=Mock(side_effect=RuntimeError("closed")))
+        main._CONNECTION_POOL.checkin(
+            pool_key, SimpleNamespace(con=driver_connection, disconnect=disconnect), created_at=created_at, healthy=True
+        )
+        _, was_reused, _, _ = main._CONNECTION_POOL.checkout(db_config)
+    finally:
+        main.clear_runtime_caches()
+
+    assert not was_reused
+    disconnect.assert_called_once()
+
+
+def test_pool_sweep_closes_idle_connections(monkeypatch: pytest.MonkeyPatch):
+    pool = main._WarehouseConnectionPool(idle_ttl_seconds=10.0)
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures=set())
+    disconnect = Mock()
+    now = time.monotonic()
+    _, _, created_at, pool_key = pool.checkout(db_config)
+    pool.checkin(pool_key, SimpleNamespace(disconnect=disconnect), created_at=created_at, healthy=True)
+
+    pool.close_idle()
+    disconnect.assert_not_called()
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: now + 11.0)
+    pool.close_idle()
+
+    disconnect.assert_called_once()
+
+
+def test_token_validation_reconnects_when_a_guard_fails_on_a_dead_connection(monkeypatch: pytest.MonkeyPatch):
+    from nao_core.config.databases.allow_listed_only_guard import AllowListedOnlyGuardError
+
+    executed: list[tuple[int, str]] = []
+    db_config = _pooled_fake_db(executed, failures=set())
+    validated_on: list[int] = []
+
+    def validate_sql(*_args, conn, **_kwargs):
+        validated_on.append(conn.id)
+        if conn.id == 1:
+            raise AllowListedOnlyGuardError("live schemas could not be listed") from ConnectionError("closed")
+        return "SELECT 1"
+
+    monkeypatch.setattr(main, "_validate_sql", validate_sql)
+    monkeypatch.setattr(main, "_assert_token_request_can_validate", lambda *_args: None)
+    monkeypatch.setattr(main, "query_references_base_tables", lambda *_args: True)
+    request = SimpleNamespace(sql="SELECT 1", enforce_excluded_columns=False)
+    main.clear_runtime_caches()
+    try:
+        _seed_pool(db_config)
+        main._validate_request(request, db_config, Path("."), {("public", "t")}, None, None, "db")
+        main._validate_request(request, db_config, Path("."), {("public", "t")}, None, None, "db")
+    finally:
+        main.clear_runtime_caches()
+
+    assert validated_on == [1, 2, 2]
+
+
+@pytest.mark.parametrize(
+    ("needs_allow_listed", "needs_row_security", "shares_one_lookup"),
+    [(True, False, False), (True, True, True), (False, True, False)],
+)
+def test_guards_never_resolve_tables_from_metadata_cached_by_an_earlier_request(
+    needs_allow_listed: bool, needs_row_security: bool, shares_one_lookup: bool
+):
+    first = main._request_schema_cache(needs_allow_listed, needs_row_security)
+    second = main._request_schema_cache(needs_allow_listed, needs_row_security)
+
+    assert (first is not None) == shares_one_lookup
+    assert first is None or first is not second
+
+
+def test_project_config_cache_skips_a_from_file_changed_during_the_load(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    (tmp_path / "nao_config.yaml").write_text("project_name: refs\n")
+    tables = tmp_path / "tables.yml"
+    tables.write_text("- orders\n")
+    load_calls = 0
+
+    def try_load(*_args, **_kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        config = main.NaoConfig(project_name="refs")
+        config._file_references.files[("databases",)] = "tables.yml"
+        return config
+
+    monkeypatch.setattr(main.NaoConfig, "try_load", staticmethod(try_load))
+    main.clear_runtime_caches()
+    try:
+        main._load_project_config(tmp_path, None)
+        main._load_project_config(tmp_path, None)
+        assert load_calls == 2
+
+        monkeypatch.setattr(main, "_RACY_FILE_WINDOW_NS", 0)
+        main._load_project_config(tmp_path, None)
+        main._load_project_config(tmp_path, None)
+    finally:
+        main.clear_runtime_caches()
+
+    assert load_calls == 3

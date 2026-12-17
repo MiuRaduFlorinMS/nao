@@ -11,6 +11,8 @@ import {
 	isNotNull,
 	isNull,
 	max,
+	ne,
+	not,
 	or,
 	type SQL,
 	sql,
@@ -47,6 +49,7 @@ export type ReferenceableStoryFilters = {
 	trustedOnly?: boolean;
 	storyIds?: string[];
 	folderIds?: string[];
+	excludedFolderIds?: string[];
 	sharedWithMeOnly?: boolean;
 	limit?: number;
 	offset?: number;
@@ -56,7 +59,6 @@ export type MentioningChat = {
 	chatId: string;
 	title: string;
 	updatedAt: Date;
-	isOrigin: boolean;
 };
 
 const DEFAULT_LIMIT = 20;
@@ -117,6 +119,25 @@ export async function listAllReferenceableStoryListings(
 	return rows.map((row) => toReferenceableStory(row, userId));
 }
 
+export async function listReferenceableStoryIds(
+	userId: string,
+	projectId: string,
+	storyIds: string[],
+): Promise<string[]> {
+	if (storyIds.length === 0) {
+		return [];
+	}
+	const lockedGroupIds = await listLockedUserGroupIds(projectId);
+	const rows = await db
+		.select({ storyId: s.story.id })
+		.from(s.story)
+		.leftJoin(s.chat, eq(s.story.chatId, s.chat.id))
+		.leftJoin(s.sharedStory, and(eq(s.sharedStory.storyId, s.story.id), eq(s.sharedStory.projectId, projectId)))
+		.where(and(isReferenceable(userId, projectId, lockedGroupIds, { storyIds }), exists(storyVersions())))
+		.execute();
+	return rows.map((row) => row.storyId);
+}
+
 export async function getReferenceableStory(
 	userId: string,
 	projectId: string,
@@ -126,14 +147,14 @@ export async function getReferenceableStory(
 	return story ?? null;
 }
 
-/** Lists the chats that created the story then visibly referenced by mention or card. */
+/** Lists the user's chats that visibly reference the story by mention or card, apart from the one that created it. */
 export async function listMentioningChats(
 	userId: string,
 	projectId: string,
 	storyId: string,
-	originChatId: string | null,
+	originalChatId: string | null,
 ): Promise<MentioningChat[]> {
-	const rows = await db
+	return db
 		.select({ chatId: s.chat.id, title: s.chat.title, updatedAt: s.chat.updatedAt })
 		.from(s.chat)
 		.where(
@@ -142,13 +163,13 @@ export async function listMentioningChats(
 				eq(s.chat.projectId, projectId),
 				isNull(s.chat.deletedAt),
 				isNotPageScopedChat(),
-				or(originChatId ? eq(s.chat.id, originChatId) : undefined, exists(mentioningMessageParts(storyId))),
+				originalChatId ? ne(s.chat.id, originalChatId) : undefined,
+				exists(mentioningMessageParts(storyId)),
 			),
 		)
-		.orderBy(sql`case when ${s.chat.id} = ${originChatId} then 0 else 1 end`, desc(s.chat.updatedAt))
+		.orderBy(desc(s.chat.updatedAt))
 		.limit(MAX_MENTIONING_CHATS)
 		.execute();
-	return rows.map((row) => ({ ...row, isOrigin: row.chatId === originChatId }));
 }
 
 function listingColumns(userId: string, lockedGroupIds: readonly string[]) {
@@ -202,6 +223,7 @@ function isReferenceable(
 		filters.trustedOnly ? isTrusted() : undefined,
 		filters.storyIds ? inArray(s.story.id, filters.storyIds) : undefined,
 		filters.folderIds ? isInFolders(filters.folderIds) : undefined,
+		filters.excludedFolderIds?.length ? not(isInFolders(filters.excludedFolderIds)) : undefined,
 		filters.sharedWithMeOnly ? isSharedSpecificallyWith(userId, lockedGroupIds) : undefined,
 	);
 }

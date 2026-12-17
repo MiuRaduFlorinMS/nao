@@ -110,7 +110,7 @@ const settingsNavGroups: NavGroup[] = [
 				visible: ({ isAdmin, isContextAdmin }) => isAdmin || isContextAdmin,
 			},
 			{
-				label: 'File Explorer',
+				label: 'Context Hub',
 				to: '/settings/context-explorer',
 				visible: ({ isAdmin, isContextAdmin }) => isAdmin || isContextAdmin,
 			},
@@ -131,7 +131,7 @@ const settingsNavGroups: NavGroup[] = [
 			{
 				label: 'Monitoring',
 				to: '/settings/monitoring',
-				visible: ({ isAdmin, isAutomationsEnabled }) => isAdmin && isAutomationsEnabled,
+				visible: ({ isAdmin }) => isAdmin,
 			},
 			{
 				label: 'Usage & Costs',
@@ -160,6 +160,14 @@ const settingsNavGroups: NavGroup[] = [
 				to: '/settings/organization/members',
 				visible: ({ isViewer }) => !isViewer,
 				exact: true,
+			},
+			{
+				label: 'Analysed',
+				to: '/settings/organization/analysed',
+				visible: ({ isOrgAdmin }) => isOrgAdmin,
+				exact: true,
+				badge: '🎁 New',
+				badgeVariant: 'new',
 			},
 			{
 				label: 'Billing & Credits',

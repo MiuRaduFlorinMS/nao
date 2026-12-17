@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import { buildStoryChartBlock, buildStoryFilterBlock, buildStoryMapBlock } from '../src/chart-block';
 import {
+	extractQueryIds,
 	getGridTemplateColumns,
 	getStoryFiltersFromCode,
 	getStoryParametersFromCode,
 	groupBlocksIntoGrid,
+	incompleteMapMessage,
 	insertGridColumn,
 	mapBlockToInput,
 	parseChartBlock,
@@ -596,6 +598,42 @@ describe('splitCodeIntoSegments chart total visibility', () => {
 	});
 });
 
+describe('splitCodeIntoSegments chart breakdown', () => {
+	it('round-trips breakdown_key and breakdown_limit through buildStoryChartBlock', () => {
+		const code = buildStoryChartBlock({
+			query_id: 'q1',
+			chart_type: 'stacked_area',
+			x_axis_key: 'week',
+			x_axis_type: 'date',
+			series: [{ data_key: 'domains' }],
+			title: 'Domains by version',
+			breakdown_key: 'nao_version',
+			breakdown_limit: 5,
+		});
+
+		expect(chartOf(code)).toMatchObject({ breakdownKey: 'nao_version', breakdownLimit: 5 });
+	});
+});
+
+describe('splitCodeIntoSegments chart height', () => {
+	it('round-trips an explicit height and enforces the bounds for handwritten blocks', () => {
+		const code = buildStoryChartBlock({
+			query_id: 'q1',
+			chart_type: 'bar',
+			x_axis_key: 'month',
+			x_axis_type: null,
+			series: [{ data_key: 'revenue' }],
+			title: 'Revenue',
+			height: 500,
+		});
+
+		expect(chartOf(code)?.height).toBe(500);
+		expect(chartOf(code.replace('height="500"', 'height="120"'))?.height).toBe(200);
+		expect(chartOf(code.replace('height="500"', 'height="300.5"'))?.height).toBe(301);
+		expect(chartOf(code.replace('height="500"', 'height="999999"'))?.height).toBe(2000);
+	});
+});
+
 describe('splitCodeIntoSegments chart legend visibility', () => {
 	const chartWithLegend = (attr: string) =>
 		`<chart query_id="q1" chart_type="bar" x_axis_key="month" series='[{"data_key":"rev"}]'${attr} />`;
@@ -761,6 +799,27 @@ describe('story filter tags', () => {
 		]);
 	});
 
+	it('builds, parses, and extracts an options query source', () => {
+		const code = buildStoryFilterBlock({
+			id: 'customer',
+			label: 'Customer',
+			type: 'multi_select',
+			options_query_id: 'query_customer_options',
+		});
+
+		expect(code).toContain('options_query_id="query_customer_options"');
+		expect(getStoryFiltersFromCode(code)).toEqual([
+			{
+				id: 'customer',
+				label: 'Customer',
+				filterType: 'multi_select',
+				optionsQueryId: 'query_customer_options',
+				rawTag: expect.any(String),
+			},
+		]);
+		expect(extractQueryIds(code)).toEqual(new Set(['query_customer_options']));
+	});
+
 	it('parses exact text filters and dependent selects', () => {
 		const code = [
 			buildStoryFilterBlock({ id: 'user', label: 'User ID', type: 'text', value_type: 'number' }),
@@ -898,6 +957,83 @@ describe('mapBlockToInput', () => {
 	it('defaults the map type to points', () => {
 		const map = parseMapBlock('query_id="q1" latitude_key="lat" longitude_key="lng" title="Points"');
 		expect(mapBlockToInput(map!).map_type).toBe('points');
+	});
+
+	it('round-trips a curved lines block through buildStoryMapBlock', () => {
+		const input = {
+			query_id: 'q1',
+			map_type: 'lines' as const,
+			origin_latitude_key: 'from_lat',
+			origin_longitude_key: 'from_lng',
+			destination_latitude_key: 'to_lat',
+			destination_longitude_key: 'to_lng',
+			width_key: 'trips',
+			curved: true,
+			arrows: false,
+			title: 'Flows',
+		};
+		const tag = buildStoryMapBlock(input);
+
+		expect(mapBlockToInput(parseMapBlock(tag.slice('<map '.length, -3))!)).toMatchObject(input);
+	});
+});
+
+describe('incomplete map blocks', () => {
+	it('keeps a point map without coordinates as a segment naming the missing attributes', () => {
+		const segments = splitCodeIntoSegments(
+			'## Stores\n<map query_id="query_46a998e7" map_type="scatter_bubble" title="Stores" />',
+		);
+
+		expect(segments).toMatchObject([
+			{ type: 'markdown', content: '## Stores' },
+			{
+				type: 'map',
+				map: { queryId: 'query_46a998e7', missingAttributes: ['latitude_key', 'longitude_key'] },
+			},
+		]);
+	});
+
+	it('names only the coordinate column that is missing', () => {
+		const map = parseMapBlock('query_id="q1" map_type="points" latitude_key="lat"');
+		expect(map?.missingAttributes).toEqual(['longitude_key']);
+	});
+
+	it('does not flag a complete point map or a choropleth', () => {
+		const points = parseMapBlock('query_id="q1" map_type="points" latitude_key="lat" longitude_key="lng"');
+		const choropleth = parseMapBlock('query_id="q1" map_type="choropleth" value_key="v" geometry_key="g"');
+
+		expect(points).not.toHaveProperty('missingAttributes');
+		expect(choropleth).not.toHaveProperty('missingAttributes');
+	});
+
+	it.each([
+		{
+			variant: 'a lines map without a line source',
+			attributes: '',
+			missing: [
+				'origin_latitude_key',
+				'origin_longitude_key',
+				'destination_latitude_key',
+				'destination_longitude_key',
+			],
+		},
+		{
+			variant: 'a lines map without its destination columns',
+			attributes: 'origin_latitude_key="a" origin_longitude_key="b"',
+			missing: ['destination_latitude_key', 'destination_longitude_key'],
+		},
+		{ variant: 'a lines map with a geometry column', attributes: 'geometry_key="route"', missing: undefined },
+	])('names the line columns missing from $variant', ({ attributes, missing }) => {
+		const map = parseMapBlock(`query_id="q1" map_type="lines" ${attributes}`);
+
+		expect(map?.missingAttributes).toEqual(missing);
+	});
+
+	it('describes the incomplete map for the placeholder', () => {
+		const map = parseMapBlock('query_id="q1" map_type="points"');
+		expect(incompleteMapMessage(map!)).toBe(
+			'Map cannot be displayed: the <map> tag is missing latitude_key, longitude_key (query: q1)',
+		);
 	});
 });
 

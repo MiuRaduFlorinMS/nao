@@ -299,7 +299,7 @@ class ProjectMattermostBot {
 			});
 			await this._saveOrUpdateUserMessage(ctx);
 
-			const [chat] = await chatQueries.getChat(ctx.chatId);
+			const [chat] = await chatQueries.getChat(ctx.chatId, { queryResultPreviews: true });
 			if (!chat) {
 				throw new Error('Chat not found after saving message');
 			}
@@ -1072,6 +1072,7 @@ class MattermostService {
 			current.redirectUrl !== next.redirectUrl ||
 			current.modelSelection?.provider !== next.modelSelection?.provider ||
 			current.modelSelection?.modelId !== next.modelSelection?.modelId ||
+			current.modelSelection?.llmConfigId !== next.modelSelection?.llmConfigId ||
 			current.interactiveButtonsEnabled !== next.interactiveButtonsEnabled ||
 			current.callbackUrl !== next.callbackUrl
 		);

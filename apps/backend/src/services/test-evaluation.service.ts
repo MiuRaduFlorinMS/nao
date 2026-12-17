@@ -1,15 +1,17 @@
+import type { SemanticLayerMode } from '@nao/shared/types';
+
 import { executeQuery } from '../agents/tools/execute-sql';
 import { getAgentSettings, getUserRoleInProject, retrieveProjectById } from '../queries/project.queries';
 import type { TestAssertion, TestComparisonTolerances, TestModel, TestVerdict } from '../types/test-run';
 import type { ToolContext } from '../types/tools';
 import { evaluateTestVerdict, type TestVerification } from '../utils/test-verdict';
 import type { AgentRunResult } from './agent';
-import { hasFeature, LICENSE_FEATURES } from './license.service';
-import { getAzureAccessTokenForUser } from './microsoft-auth.service';
 import { getProjectRuntimeEnvVars } from './project-runtime-env';
 import { resolveSemanticLayerMode } from './semantic-layer.service';
+import { buildRunSqlQueryTag } from './sql-query-tag.service';
 import { TestAgentService, testAgentService, type ToolCallResult, type VerificationResult } from './test-agent.service';
 import { resolveProjectContextAccess } from './user-group-context-access.service';
+import { getWarehouseAccessTokenForUser } from './warehouse-access-token.service';
 
 interface TestAttemptInput {
 	prompt: string;
@@ -66,7 +68,13 @@ export async function evaluateTestAttempt(input: {
 	return { toolCalls, verification, verdict };
 }
 
-async function runReferenceQuery(projectId: string, userId: string, sql: string, databaseId: string | undefined) {
+/** Runs the reference SQL of a test as a run would, to show the data the agent's answer must match. */
+export async function runReferenceQuery(
+	projectId: string,
+	userId: string,
+	sql: string,
+	databaseId: string | undefined,
+) {
 	const toolContext = await buildVerificationToolContext(projectId, userId);
 	return executeQuery({ sql_query: sql, database_id: databaseId }, toolContext);
 }
@@ -77,11 +85,28 @@ async function buildVerificationToolContext(projectId: string, userId: string): 
 	if (!projectFolder) {
 		throw new Error('Project path does not exist.');
 	}
-	const [envVars, azureAccessToken, contextAccess, semanticLayerMode] = await Promise.all([
+	const [envVars, warehouseAccessToken, contextAccess] = await Promise.all([
 		getProjectRuntimeEnvVars(projectId),
-		hasFeature(LICENSE_FEATURES.sso).then((has) => (has ? getAzureAccessTokenForUser(userId) : null)),
+		getWarehouseAccessTokenForUser(userId, projectId),
 		resolveProjectContextAccess(projectId, userId, projectFolder),
-		resolveReferenceSemanticLayerMode(projectId, userId, projectFolder),
+	]);
+	const agentSettings = await getAgentSettings(projectId);
+	const [semanticLayerMode, sqlQueryTag] = await Promise.all([
+		resolveReferenceSemanticLayerMode(
+			projectId,
+			userId,
+			projectFolder,
+			contextAccess.semanticLayerModeOverride,
+			agentSettings,
+		),
+		buildRunSqlQueryTag({
+			projectFolder,
+			agentSettings,
+			projectId,
+			userId,
+			source: 'test',
+			groupAccess: contextAccess.userRulesGroupAccess,
+		}),
 	]);
 	return {
 		projectFolder,
@@ -91,10 +116,12 @@ async function buildVerificationToolContext(projectId: string, userId: string): 
 		supportsCustomCharts: false,
 		agentSettings: null,
 		semanticLayerMode,
+		sqlQueryTag,
 		adminMode: false,
 		envVars,
-		azureAccessToken,
+		warehouseAccessToken,
 		warehouseTableAccess: contextAccess.warehouseTableAccess,
+		warehouseColumnSecurity: contextAccess.warehouseColumnSecurity,
 		warehouseRowSecurity: contextAccess.warehouseRowSecurity,
 		docsContextAccess: contextAccess.docsContextAccess,
 		filesContextAccess: contextAccess.filesContextAccess,
@@ -111,10 +138,16 @@ async function buildVerificationToolContext(projectId: string, userId: string): 
  * Admins and context admins write the reference SQL of tests, including the SQL compiled from semantic queries, so it
  * reaches the warehouse for them even when the project only allows the semantic layer.
  */
-async function resolveReferenceSemanticLayerMode(projectId: string, userId: string, projectFolder: string) {
+async function resolveReferenceSemanticLayerMode(
+	projectId: string,
+	userId: string,
+	projectFolder: string,
+	groupOverride: SemanticLayerMode | null,
+	agentSettings: Awaited<ReturnType<typeof getAgentSettings>>,
+) {
 	const role = await getUserRoleInProject(projectId, userId);
 	if (role === 'admin' || role === 'context_admin') {
 		return null;
 	}
-	return resolveSemanticLayerMode(projectFolder, await getAgentSettings(projectId));
+	return resolveSemanticLayerMode(projectFolder, agentSettings, groupOverride);
 }

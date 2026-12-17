@@ -2,34 +2,45 @@ import type { DBScheduledJob } from '../db/abstractSchema';
 import { env } from '../env';
 import * as activityQueries from '../queries/activity.queries';
 import * as storyQueries from '../queries/story.queries';
-import { refreshStoryData } from '../services/live-story';
+import * as storyViewerDataCacheQueries from '../queries/story-viewer-data-cache.queries';
+import { refreshStoryForActivity } from '../services/live-story';
 import {
 	NotificationChannelDeliveryError,
 	notifyStoryRefreshed,
 	notifyStoryRefreshFailed,
 } from '../services/notification.service';
-import { enqueueOnce } from '../services/scheduler.service';
-import { warmStoryFilterOptions } from '../services/story-filter-options';
+import { enqueueOnce, type JobScope } from '../services/scheduler.service';
+import { warmStoryFilterOptionsByStoryId } from '../services/story-filter-options';
+import { enqueueStoryAutoFix } from '../services/story-refresh.service';
 import { logAnalyticsEvent } from '../utils/analytics-event';
 import { withKeyedLock } from '../utils/keyed-lock';
 import { logger } from '../utils/logger';
-import { deliverStoryOnRefresh, STORY_DELIVERY_JOB_NAME } from './story-delivery.handler';
-
-export const STORY_REFRESH_JOB_NAME = 'story.refresh';
+import {
+	deliverStoryOnRefresh,
+	recordDeliverySkippedByRefresh,
+	STORY_DELIVERY_JOB_NAME,
+} from './story-delivery.handler';
 
 type StoryRefreshJobPayload = {
 	storyId?: string;
 };
 
-export async function storyRefreshHandler(payload: StoryRefreshJobPayload, _job?: DBScheduledJob): Promise<void> {
+export async function storyRefreshHandler(payload: StoryRefreshJobPayload, job?: DBScheduledJob): Promise<void> {
 	const storyId = payload.storyId;
 	if (!storyId) {
 		throw new Error('storyId is required.');
 	}
-	await runScheduledStoryRefresh(storyId);
+	try {
+		await runScheduledStoryRefresh(storyId);
+	} catch (error) {
+		if (!job || job.attempts >= job.maxAttempts) {
+			await enqueueStoryAutoFix(storyId, error, 'schedule');
+		}
+		throw error;
+	}
 }
 
-export async function resolveStoryRefreshProjectId(payload: StoryRefreshJobPayload): Promise<string> {
+export async function resolveStoryRefreshScope(payload: StoryRefreshJobPayload): Promise<JobScope> {
 	if (!payload.storyId) {
 		throw new Error('storyId is required.');
 	}
@@ -41,7 +52,7 @@ export async function resolveStoryRefreshProjectId(payload: StoryRefreshJobPaylo
 	if (!projectId) {
 		throw new Error(`Story ${payload.storyId} is missing a project; cannot schedule refresh.`);
 	}
-	return projectId;
+	return { projectId, ownerId: story.userId ?? (await storyQueries.getStoryOwnerId(story.id)) };
 }
 
 /**
@@ -58,9 +69,6 @@ async function runLockedScheduledStoryRefresh(storyId: string): Promise<void> {
 	const story = await storyQueries.getStoryById(storyId);
 	if (!story) {
 		throw new Error(`Story not found: ${storyId}`);
-	}
-	if (!story.chatId) {
-		throw new Error(`Story has no chat to refresh: ${storyId}`);
 	}
 	if (!story.isLive || story.archivedAt) {
 		return;
@@ -80,26 +88,27 @@ async function runLockedScheduledStoryRefresh(storyId: string): Promise<void> {
 	});
 
 	try {
-		const { queryData } = await refreshStoryData(story.chatId, story.slug, {
+		const { queryData, queriesRefreshed } = await refreshStoryForActivity(storyId, activity.id, {
 			billingAccessVerifiedProjectId: projectId,
 		});
-		const queriesRefreshed = Object.keys(queryData).length;
-		await activityQueries.completeActivity(activity.id, { queriesRefreshed });
-		await warmFilterOptionsAfterRefresh(story.chatId, story.slug, projectId, storyId);
-		await notifyStoryRefreshed({
-			projectId,
-			ownerId: userId,
-			storyId,
-			storyTitle: story.title,
-			queriesRefreshed,
-			trigger: 'schedule',
-		}).catch((notifyError) => {
-			logger.error(`Failed to notify story refresh: ${String(notifyError)}`, {
-				source: 'system',
+		await storyViewerDataCacheQueries.deleteStoryViewerDataCache(story.id);
+		await warmFilterOptionsAfterRefresh(projectId, storyId);
+		if (queriesRefreshed > 0) {
+			await notifyStoryRefreshed({
 				projectId,
-				context: { storyId },
+				ownerId: userId,
+				storyId,
+				storyTitle: story.title,
+				queriesRefreshed,
+				trigger: 'schedule',
+			}).catch((notifyError) => {
+				logger.error(`Failed to notify story refresh: ${String(notifyError)}`, {
+					source: 'system',
+					projectId,
+					context: { storyId },
+				});
 			});
-		});
+		}
 		logAnalyticsEvent({
 			projectId,
 			type: 'refresh',
@@ -107,7 +116,7 @@ async function runLockedScheduledStoryRefresh(storyId: string): Promise<void> {
 			actorUserId: userId,
 			storyId,
 			chatId: story.chatId,
-			metadata: { type: 'refresh', trigger: 'scheduled', queriesRefreshed: Object.keys(queryData).length },
+			metadata: { type: 'refresh', trigger: 'scheduled', queriesRefreshed },
 		});
 		await deliverStoryOnRefresh(storyId, story.cacheSchedule, queryData).catch(async (error) => {
 			logger.error(`Story delivery after scheduled refresh failed; enqueuing retry: ${String(error)}`, {
@@ -131,7 +140,13 @@ async function runLockedScheduledStoryRefresh(storyId: string): Promise<void> {
 			projectId,
 			context: { storyId, activityId: activity.id },
 		});
-		await activityQueries.failActivity(activity.id, message);
+		await recordDeliverySkippedByRefresh(storyId, story.cacheSchedule, message).catch((recordError) => {
+			logger.error(`Failed to record the delivery a failed refresh skipped: ${String(recordError)}`, {
+				source: 'system',
+				projectId,
+				context: { storyId },
+			});
+		});
 		await notifyStoryRefreshFailed({
 			projectId,
 			ownerId: userId,
@@ -150,11 +165,11 @@ async function runLockedScheduledStoryRefresh(storyId: string): Promise<void> {
 	}
 }
 
-async function warmFilterOptionsAfterRefresh(chatId: string, slug: string, projectId: string, storyId: string) {
+async function warmFilterOptionsAfterRefresh(projectId: string, storyId: string) {
 	if (!env.BETA_STORY_FILTERS_ENABLED) {
 		return;
 	}
-	await warmStoryFilterOptions(chatId, slug, { billingAccessVerifiedProjectId: projectId }).catch((error) => {
+	await warmStoryFilterOptionsByStoryId(storyId, { billingAccessVerifiedProjectId: projectId }).catch((error) => {
 		logger.warn(`Failed to warm story filter options: ${String(error)}`, {
 			source: 'system',
 			projectId,

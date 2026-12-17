@@ -1,3 +1,4 @@
+import { STORY_PENDING_CHARTS_ATTRIBUTE } from '@nao/shared/story-app';
 import sharp from 'sharp';
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -18,11 +19,23 @@ describe.skipIf(!isChromeAvailable)('rendering a story screenshot', () => {
 		await closeBrowser();
 	});
 
-	it('captures the first screen of a story that rendered cleanly', async () => {
-		const screenshot = await renderStoryScreenshot(readyPage('<p>content</p>'), VIEWPORT, []);
+	it('captures the first screen with the bundled heading font', async () => {
+		const screenshot = await renderStoryScreenshot(
+			readyPage(
+				'<h1 style="font: 600 90px Borna, sans-serif"></h1>',
+				`document.fonts.load('600 90px Borna').then(([face]) => {
+					if (face?.status === 'loaded' && face.weight === '600') {
+						document.querySelector('h1').textContent = 'Orders Performance Review';
+					}
+				});`,
+			),
+			VIEWPORT,
+			[],
+		);
 
 		const metadata = await sharp(screenshot.image).metadata();
 		expect(metadata).toMatchObject({ format: 'png', width: 1280, height: 800 });
+		expect(screenshot.blank).toBe(false);
 		expect(isBrokenRender(screenshot)).toBe(false);
 	});
 
@@ -31,13 +44,14 @@ describe.skipIf(!isChromeAvailable)('rendering a story screenshot', () => {
 			readyPage(
 				'<p>content</p>',
 				`window.postMessage({ type: 'nao-story:error', message: 'boundary error' }, '*');
+				window.postMessage({ type: 'nao-story:error', message: 'boundary error\\n    at Component' }, '*');
 				setTimeout(() => { throw new Error('thrown error'); });`,
 			),
 			VIEWPORT,
 			[],
 		);
 
-		expect(screenshot.runtimeErrors).toEqual(expect.arrayContaining(['boundary error', 'thrown error']));
+		expect(screenshot.runtimeErrors).toEqual(['thrown error', 'boundary error\n    at Component']);
 		expect(isBrokenRender(screenshot)).toBe(true);
 	});
 
@@ -92,6 +106,23 @@ describe.skipIf(!isChromeAvailable)('rendering a story screenshot', () => {
 		);
 
 		expect(screenshot.blockErrors).toEqual([]);
+	});
+
+	it('waits for chart plugins that are still drawing', async () => {
+		const screenshot = await renderStoryScreenshot(
+			readyPage(
+				'',
+				`document.documentElement.setAttribute('${STORY_PENDING_CHARTS_ATTRIBUTE}', '1');
+				setTimeout(() => {
+					document.body.insertAdjacentHTML('beforeend', '<p>drawn late</p>');
+					document.documentElement.removeAttribute('${STORY_PENDING_CHARTS_ATTRIBUTE}');
+				}, 3000);`,
+			),
+			VIEWPORT,
+			[],
+		);
+
+		expect(screenshot.blank).toBe(false);
 	});
 
 	it('is broken when the app never finishes mounting', { timeout: 60_000 }, async () => {

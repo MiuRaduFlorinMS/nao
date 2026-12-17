@@ -291,7 +291,7 @@ class ProjectDiscordBot {
 			});
 			await this._saveOrUpdateUserMessage(ctx);
 
-			const [chat] = await chatQueries.getChat(ctx.chatId);
+			const [chat] = await chatQueries.getChat(ctx.chatId, { queryResultPreviews: true });
 			if (!chat) {
 				throw new Error('Chat not found after saving message');
 			}
@@ -1049,6 +1049,7 @@ class DiscordService {
 			current.redirectUrl !== next.redirectUrl ||
 			current.modelSelection?.provider !== next.modelSelection?.provider ||
 			current.modelSelection?.modelId !== next.modelSelection?.modelId ||
+			current.modelSelection?.llmConfigId !== next.modelSelection?.llmConfigId ||
 			!isSameStringArray(current.mentionRoleIds, next.mentionRoleIds) ||
 			!isSameStringArray(current.respondToChannelIds, next.respondToChannelIds) ||
 			current.fallbackUserId !== next.fallbackUserId ||

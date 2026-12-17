@@ -1,5 +1,6 @@
 import '../../src/env';
 
+import { LOCAL_DATABASE_ID, type story } from '@nao/shared/tools';
 import type { Tool } from 'ai';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -10,7 +11,7 @@ import s from '../../src/db/abstractSchema';
 import { db } from '../../src/db/db';
 import { renderToMarkdown } from '../../src/lib/markdown';
 import { listGroupedChats, listQuickQuestionChats, searchUserChats } from '../../src/queries/chat.queries';
-import { getLatestSqlQueriesByIds } from '../../src/queries/execute-sql.queries';
+import { getLatestSqlQueriesByIds, getLatestSqlQueryDataByIds } from '../../src/queries/execute-sql.queries';
 import { getLatestVersionByChatAndSlug } from '../../src/queries/story.queries';
 import { resolveStoryOriginConversation } from '../../src/services/story-origin';
 import { addStoryQuestionReference, resolveLinkedStory } from '../../src/services/story-question';
@@ -278,6 +279,41 @@ describe('quick questions on a story', () => {
 		});
 	});
 
+	it('copies the queries a local query reads to the story chat, so it can refresh there', async () => {
+		const linkedStory = await resolveLinkedStory({
+			userId: OWNER_ID,
+			projectId: PROJECT_ID,
+			forkMetadata: questionMetadata(),
+		});
+		await insertQuery(QUESTION_CHAT_ID, 'query_upstream', 'select label, value from orders');
+		const queryResults: ToolContext['queryResults'] = new Map([
+			[
+				'query_local',
+				{
+					columns: ['label'],
+					data: [{ label: 'a' }],
+					sqlQuery: 'select label from query_upstream',
+					databaseId: LOCAL_DATABASE_ID,
+				},
+			],
+		]);
+
+		await runStoryTool(
+			{ action: 'replace', id: STORY_ID, code: `${ORIGINAL_CODE}<table query_id="query_local" />\n` },
+			{ chatId: QUESTION_CHAT_ID, userId: OWNER_ID, linkedStory, queryResults },
+		);
+
+		expect(
+			await getLatestSqlQueriesByIds(ORIGIN_CHAT_ID, new Set(['query_local', 'query_upstream'])),
+		).toMatchObject({
+			query_local: { sqlQuery: 'select label from query_upstream', databaseId: LOCAL_DATABASE_ID },
+			query_upstream: { sqlQuery: 'select label, value from orders' },
+		});
+		expect(await getLatestSqlQueryDataByIds(ORIGIN_CHAT_ID, new Set(['query_upstream']))).toEqual({
+			query_upstream: { columns: ['label', 'value'], data: [{ label: 'a', value: 1 }] },
+		});
+	});
+
 	it('copies a semantic query to the story chat as a semantic query, so the story keeps compiling it', async () => {
 		const linkedStory = await resolveLinkedStory({
 			userId: OWNER_ID,
@@ -360,7 +396,7 @@ describe('quick questions on a story', () => {
 		expect((await getLatestVersionByChatAndSlug(QUESTION_CHAT_ID, SLUG))?.code).toBe('# Shadow');
 	});
 
-	it('refuses to create a story under the id of the story the question is about', async () => {
+	it('refuses to create a story named like the story the question is about', async () => {
 		const linkedStory = await resolveLinkedStory({
 			userId: OWNER_ID,
 			projectId: PROJECT_ID,
@@ -368,25 +404,7 @@ describe('quick questions on a story', () => {
 		});
 
 		const output = await runStoryTool(
-			{ action: 'create', id: STORY_ID, code: '# Copy' },
-			{ chatId: QUESTION_CHAT_ID, userId: OWNER_ID, linkedStory },
-		);
-
-		expect(output).toMatchObject({
-			success: false,
-			error: expect.stringContaining('it is the story this question is about'),
-		});
-	});
-
-	it('refuses to create a story under the slug of the story the question is about', async () => {
-		const linkedStory = await resolveLinkedStory({
-			userId: OWNER_ID,
-			projectId: PROJECT_ID,
-			forkMetadata: questionMetadata(),
-		});
-
-		const output = await runStoryTool(
-			{ action: 'create', id: SLUG, code: '# Copy' },
+			{ action: 'create', title: 'Revenue', code: '# Copy' },
 			{ chatId: QUESTION_CHAT_ID, userId: OWNER_ID, linkedStory },
 		);
 
@@ -415,7 +433,7 @@ function questionMetadata(): ForkMetadata {
 }
 
 async function runStoryTool(
-	input: { action: 'replace' | 'create'; id: string; code: string },
+	input: story.Input,
 	context: {
 		chatId: string;
 		userId: string;
@@ -423,7 +441,7 @@ async function runStoryTool(
 		queryResults?: ToolContext['queryResults'];
 	},
 ) {
-	const tool = storyTool as Tool<typeof input, { success: boolean }>;
+	const tool = storyTool as Tool<story.Input, { success: boolean }>;
 	return executeTool(
 		tool,
 		input,
@@ -505,6 +523,7 @@ async function insertSemanticQuery(chatId: string, queryId: string) {
 		type: 'tool-execute_semantic_query',
 		toolName: 'execute_semantic_query',
 		toolCallId: `${messageId}-call`,
+		queryId,
 		toolState: 'output-available',
 		toolInput: { metrics: ['revenue'], group_by: ['metric_time__month'], name: 'Revenue by month' },
 		toolOutput: {
@@ -527,6 +546,7 @@ async function insertQuery(chatId: string, queryId: string, sqlQuery: string) {
 		type: 'tool-execute_sql',
 		toolName: 'execute_sql',
 		toolCallId: `${messageId}-call`,
+		queryId,
 		toolState: 'output-available',
 		toolInput: { sql_query: sqlQuery },
 		toolOutput: { id: queryId, columns: ['label', 'value'], data: [{ label: 'a', value: 1 }], row_count: 1 },

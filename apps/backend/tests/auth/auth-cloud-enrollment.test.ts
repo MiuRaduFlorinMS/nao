@@ -24,6 +24,10 @@ const mocks = vi.hoisted(() => ({
 	},
 	findOrganizationByEmailDomain: vi.fn(),
 	getUser: vi.fn(),
+	isUserDeactivated: vi.fn(),
+	refuseDeactivatedAccount: vi.fn(),
+	screenSignup: vi.fn(),
+	loggerWarn: vi.fn(),
 	markEmailVerified: vi.fn(),
 }));
 
@@ -70,11 +74,21 @@ vi.mock('../../src/queries/project.queries', () => ({ listUserProjects: vi.fn() 
 vi.mock('../../src/queries/user.queries', () => ({
 	countUsers: vi.fn().mockResolvedValue(0),
 	getUser: mocks.getUser,
+	isUserDeactivated: mocks.isUserDeactivated,
 	markEmailVerified: mocks.markEmailVerified,
 }));
 vi.mock('../../src/services/auth-user-onboarding.service', () => ({
 	initializeSelfHostedUserAfterCreation: vi.fn(),
 }));
+vi.mock('../../src/services/cloud-sso-auth.service', () => ({
+	assertCloudSsoSignInAllowed: vi.fn(),
+	augmentPluginsWithCloudSso: vi.fn(),
+	CLOUD_SSO_SIGN_IN_PATH: '/sign-in/sso',
+	findCloudSsoOrganizationId: vi.fn().mockResolvedValue(null),
+	getCloudSsoDisabledPaths: vi.fn(() => []),
+	isCloudSsoEmailTrusted: vi.fn().mockResolvedValue(false),
+}));
+vi.mock('../../src/services/session-rotation-auth.service', () => ({ sessionRotation: vi.fn(() => ({})) }));
 vi.mock('../../src/services/credit-grant.service', () => ({
 	activateUserJoinCandidates: vi.fn(),
 }));
@@ -83,6 +97,9 @@ vi.mock('../../src/services/email', () => ({
 }));
 vi.mock('../../src/services/github', () => ({ githubOAuthConfig: vi.fn(() => null) }));
 vi.mock('../../src/services/gitlab', () => ({ gitlabOAuthConfig: vi.fn(() => null) }));
+vi.mock('../../src/services/groups-config-apply.service', () => ({
+	tryReconcileGroupsMembershipsForUser: vi.fn(),
+}));
 vi.mock('../../src/services/license.service', () => ({
 	hasFeature: vi.fn().mockResolvedValue(false),
 	LICENSE_FEATURES: { sso: 'sso' },
@@ -100,6 +117,11 @@ vi.mock('../../src/services/oidc-auth.service', () => ({
 	getTrustedProvidersForOidc: vi.fn(() => []),
 }));
 vi.mock('../../src/services/scheduler.service', () => ({ enqueueOnce: mocks.enqueueOnce }));
+vi.mock('../../src/services/signup-screening.service', () => ({
+	readSignupOrigin: vi.fn(() => ({ ipAddress: '203.0.113.7' })),
+	refuseDeactivatedAccount: mocks.refuseDeactivatedAccount,
+	screenSignup: mocks.screenSignup,
+}));
 vi.mock('../../src/services/sso-login-sync.service', () => ({ syncSsoLoginGroups: vi.fn() }));
 vi.mock('../../src/services/sso-session.service', () => ({ shouldExpireSsoSession: vi.fn() }));
 vi.mock('../../src/utils/email-builders', () => ({
@@ -108,7 +130,7 @@ vi.mock('../../src/utils/email-builders', () => ({
 	buildVerifyEmail: mocks.buildVerifyEmail,
 }));
 vi.mock('../../src/utils/logger', () => ({
-	logger: { error: vi.fn(), warn: vi.fn() },
+	logger: { error: vi.fn(), warn: mocks.loggerWarn },
 	serializeError: vi.fn(),
 }));
 
@@ -124,7 +146,13 @@ interface CapturedAuthOptions {
 	databaseHooks: {
 		user: {
 			create: {
+				before: (user: { email: string }, context: { params: { id: string } }) => Promise<unknown>;
 				after: (user: { id: string; email: string }, context: { params: { id: string } }) => Promise<void>;
+			};
+		};
+		session: {
+			create: {
+				before: (session: { userId: string }, context: { path: string }) => Promise<unknown>;
 			};
 		};
 	};
@@ -173,6 +201,12 @@ describe('Cloud Google organization enrollment', () => {
 			requiresPasswordReset: false,
 		}));
 		mocks.markEmailVerified.mockReset().mockResolvedValue(true);
+		mocks.loggerWarn.mockReset();
+		mocks.screenSignup.mockReset().mockResolvedValue('allow');
+		mocks.isUserDeactivated.mockReset().mockResolvedValue(false);
+		mocks.refuseDeactivatedAccount.mockReset().mockImplementation(() => {
+			throw new Error('ACCOUNT_DEACTIVATED');
+		});
 	});
 
 	it('adds a matched organization member and queues a welcome for a verified social user', async () => {
@@ -210,6 +244,10 @@ describe('Cloud Google organization enrollment', () => {
 				'/send-verification-email': {
 					window: 60,
 					max: 3,
+				},
+				'/sign-up/email': {
+					window: 3600,
+					max: 5,
 				},
 			},
 		});
@@ -305,6 +343,95 @@ describe('Cloud Google organization enrollment', () => {
 		});
 		expect(mocks.emailSend).toHaveBeenCalledTimes(2);
 		expect(mocks.emailSend).toHaveBeenCalledWith('known@example.com', { subject: 'Exists', html: '<p>Exists</p>' });
+	});
+
+	it.each([
+		['rejects and logs a disposable email on cloud', 'cloud', 'probe@maildrop.cc', false],
+		['accepts a permanent email on cloud', 'cloud', 'someone@getnao.io', true],
+		['accepts a disposable email when self-hosted', 'self-hosted', 'probe@maildrop.cc', true],
+	])('%s', async (_name, mode, email, accepted) => {
+		mocks.env.NAO_MODE = mode;
+		const options = await getAuthOptions();
+
+		const creation = options.databaseHooks.user.create.before({ email }, { params: { id: 'google' } });
+
+		if (accepted) {
+			await expect(creation).resolves.toBe(true);
+			expect(mocks.loggerWarn).not.toHaveBeenCalled();
+		} else {
+			await expect(creation).rejects.toThrow('FORBIDDEN');
+			expect(mocks.loggerWarn).toHaveBeenCalledExactlyOnceWith('Blocked a signup with a disposable email', {
+				source: 'system',
+				context: { email: 'probe@maildrop.cc', provider: 'google' },
+			});
+		}
+	});
+
+	it('rejects and logs a signup the screening service blocks', async () => {
+		mocks.screenSignup.mockResolvedValue('block');
+		const options = await getAuthOptions();
+
+		const creation = options.databaseHooks.user.create.before(
+			{ email: 'someone@acme.io' },
+			{ params: { id: 'google' } },
+		);
+
+		await expect(creation).rejects.toThrow('FORBIDDEN');
+		expect(mocks.screenSignup).toHaveBeenCalledExactlyOnceWith({
+			email: 'someone@acme.io',
+			provider: 'google',
+			ipAddress: '203.0.113.7',
+		});
+		expect(mocks.loggerWarn).toHaveBeenCalledExactlyOnceWith('Blocked a signup flagged by screening', {
+			source: 'system',
+			context: { email: 'someone@acme.io', provider: 'google' },
+		});
+	});
+
+	it('creates the account of a signup the screening service holds deactivated as of its creation', async () => {
+		mocks.screenSignup.mockResolvedValue('review');
+		const options = await getAuthOptions();
+		const createdAt = new Date('2026-12-01T09:00:00Z');
+
+		const creation = options.databaseHooks.user.create.before(
+			{ email: 'someone@acme.io', createdAt },
+			{ params: { id: 'google' } },
+		);
+
+		await expect(creation).resolves.toEqual({
+			data: { email: 'someone@acme.io', createdAt, deactivatedAt: createdAt },
+		});
+	});
+
+	it.each([
+		['an active account', false, null],
+		['a deactivated account', true, 'ACCOUNT_DEACTIVATED'],
+	])('signs in %s only when it is active', async (_name, deactivated, refusal) => {
+		mocks.isUserDeactivated.mockResolvedValue(deactivated);
+		const options = await getAuthOptions();
+
+		const signIn = options.databaseHooks.session.create.before({ userId: 'user-1' }, { path: '/verify-email' });
+
+		if (refusal) {
+			await expect(signIn).rejects.toThrow(refusal);
+		} else {
+			await expect(signIn).resolves.toBe(true);
+		}
+	});
+
+	it('does not welcome a deactivated account when its email is verified', async () => {
+		mocks.getUser.mockResolvedValue({
+			id: 'held-user',
+			email: 'held@example.com',
+			emailVerified: true,
+			requiresPasswordReset: false,
+			deactivatedAt: new Date(),
+		});
+		const options = await getAuthOptions();
+
+		await options.emailVerification?.afterEmailVerification({ id: 'held-user' });
+
+		expect(mocks.enqueueOnce).not.toHaveBeenCalled();
 	});
 
 	it('leaves self-hosted email authentication unchanged', async () => {

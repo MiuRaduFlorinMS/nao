@@ -16,11 +16,20 @@ export function renderStoryKitGuide(): string {
 /** How to write a custom story with @nao/story-kit, shared by the agent prompt and the MCP authoring tools. */
 export function storyKitGuideItems(): ReactElement[] {
 	return [
+		<ListItem key='query-traceability'>
+			<Bold>Tie every visual to its query</Bold>, so users can view its SQL, edit it and ask about it: give each
+			chart, table and KPI a query of its own (not one query for the whole app) and pass its <Bold>queryId</Bold>{' '}
+			to a kit block or, for anything else, to a{' '}
+			<Bold>{'<Block kind="chart|table|kpi" queryId="..." title="..." description="...">'}</Bold> around your
+			markup, with the title and description on the Block. For rows computed in the browser (a filter, a pivot,
+			two queries joined), pass them as <Bold>data</Bold> and still set <Bold>queryId</Bold> to the query they
+			come from. Never leave a Recharts chart or a table of your own outside a Block.
+		</ListItem>,
 		<ListItem key='imports'>
 			Imports are limited to {STORY_APP_ALLOWED_IMPORTS.join(', ')} and relative paths.
 		</ListItem>,
 		<ListItem key='layout'>
-			Keep <Bold>app.tsx</Bold> small: it composes the story from imported pieces. Put each new component in its
+			Keep <Bold>app.jsx</Bold> small: it composes the story from imported pieces. Put each new component in its
 			own file, and group related files in folders (e.g. <Bold>components/</Bold>, <Bold>slides/</Bold>,{' '}
 			<Bold>sections/</Bold>) via relative imports, so the app stays readable and maintainable as it grows.
 		</ListItem>,
@@ -35,11 +44,12 @@ export function storyKitGuideItems(): ReactElement[] {
 			<Bold>decimals</Bold>. Charts: <Bold>xKey</Bold>, <Bold>series</Bold> (names or{' '}
 			{'{ key, label?, type?, axis? }'}), <Bold>height</Bold>, <Bold>stacked</Bold>, <Bold>percent</Bold>,{' '}
 			<Bold>horizontal</Bold> (bar), <Bold>area</Bold> (line), <Bold>showDataLabels</Bold>,{' '}
-			<Bold>showLegend</Bold> (defaults to shown for pies and multi-series charts). KpiCard: <Bold>valueKey</Bold>
-			, <Bold>comparison</Bold> against the previous row. DataTable: <Bold>columns</Bold>, <Bold>maxRows</Bold>{' '}
-			(caps the rows shown; tables already paginate, starting at 10 rows per page and showing more when their grid
-			row leaves room, with a rows-per-page picker), <Bold>conditionalFormats</Bold> (column → the same rule
-			display_chart's conditional_formats takes) to colour cells.
+			<Bold>showLegend</Bold> (defaults to shown for pies and multi-series charts), <Bold>breakdownKey</Bold> and{' '}
+			<Bold>breakdownLimit</Bold> (display_chart's breakdown_key and breakdown_limit). KpiCard:{' '}
+			<Bold>valueKey</Bold>, <Bold>comparison</Bold> against the previous row. DataTable: <Bold>columns</Bold>,{' '}
+			<Bold>maxRows</Bold> (caps the rows shown; tables already paginate, starting at 10 rows per page and showing
+			more when their grid row leaves room, with a rows-per-page picker), <Bold>conditionalFormats</Bold> (column
+			→ the same rule display_chart's conditional_formats takes) to colour cells.
 		</ListItem>,
 		<ListItem key='title'>
 			Title a story with your own <Bold>{'<h1>'}</Bold> and, if useful, a short lead <Bold>{'<p>'}</Bold>: they
@@ -127,8 +137,8 @@ export function storyKitGuideItems(): ReactElement[] {
 		</ListItem>,
 		<ListItem key='bespoke-visuals'>
 			For bespoke visuals the kit has no block for, wrap Recharts or your own markup in{' '}
-			<Bold>{'<Block kind="..." queryId="...">'}</Bold> (the queryId it reads, so users can view its SQL) with{' '}
-			<Bold>{'<div className="nao-chart">'}</Bold>, <Bold>seriesColor(i)</Bold> and a plain Recharts{' '}
+			<Bold>{'<Block kind="..." queryId="..." title="...">'}</Bold> (the queryId it reads, so users can view its
+			SQL) with <Bold>{'<div className="nao-chart">'}</Bold>, <Bold>seriesColor(i)</Bold> and a plain Recharts{' '}
 			<Bold>{'<Tooltip />'}</Bold> (already themed; format values with{' '}
 			<Bold>{'formatter={(value) => formatNumber(value, { format })}'}</Bold>). <Bold>useQueryData(queryId)</Bold>{' '}
 			returns <Bold>data: null</Bold> until <Bold>status</Bold> is "success", then the array of rows — guard
@@ -190,6 +200,24 @@ export function storyKitGuideItems(): ReactElement[] {
 			full-screen map sits in your layout, not in a Block) with <Bold>{'<MapTiles />'}</Bold> as the first child
 			of MapContainer: the only tiles the story can reach, themed, kept to a single world and following the
 			container's size. Leaflet's CSS is already loaded; import nothing else for it.
+		</ListItem>,
+		<ListItem key='map-boundaries'>
+			Region maps: <Bold>{'useMapBoundary("key")'}</Bold> loads one of the project's map boundary sets by its
+			literal key and returns <Bold>data</Bold> (a GeoJSON FeatureCollection, null until <Bold>status</Bold> is
+			"success") and <Bold>joinProperties</Bold>, the feature properties your rows' region values match. Draw it
+			with react-leaflet's <Bold>{'<GeoJSON data={data} style={...} />'}</Bold> and shade each feature from the
+			row whose region matches it. Never fetch GeoJSON from a URL: the story cannot reach the network. In an HTML
+			story, use <Bold>{`await ${STORY_HTML_API_GLOBAL}.mapBoundary("key")`}</Bold> →{' '}
+			{'{ geojson, joinProperties }'}.
+		</ListItem>,
+		<ListItem key='images'>
+			Images: <Bold>{'<Image src="gs://bucket/path.png" alt="..." />'}</Bold> shows a picture from a{' '}
+			<Bold>gs://</Bold>, <Bold>s3://</Bold> or <Bold>https://</Bold> source, written literally or read from a
+			query column; size it with <Bold>className</Bold> or <Bold>style</Bold>. nao reads the file with its own
+			credentials, so pass the bucket link itself, never a signed URL. Only files under the sources nao can read
+			in this project load, and publish refuses a story whose code or query rows name an image file under any
+			other. A plain <Bold>{'<img>'}</Bold> or CSS background pointing at a remote URL is blocked. In an HTML
+			story, set an image's src to <Bold>{`await ${STORY_HTML_API_GLOBAL}.image("gs://...")`}</Bold>.
 		</ListItem>,
 		<ListItem key='theme'>
 			<Bold>Never hardcode data, colours or fonts.</Bold> Read rows with <Bold>useQueryData</Bold>; style with{' '}

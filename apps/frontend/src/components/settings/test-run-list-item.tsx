@@ -1,5 +1,6 @@
+import { pluralize } from '@nao/shared';
 import { isTestFileName } from '@nao/shared/test-paths';
-import { GitBranch, History } from 'lucide-react';
+import { CalendarClock, Clock, GitBranch, History } from 'lucide-react';
 import type { TestModel } from '@nao/backend/test-run';
 
 import type { TestRunSummary } from '@/components/settings/test-run-types';
@@ -19,6 +20,7 @@ import { cn } from '@/lib/utils';
 /** A run of the suite, or of one test in its history, which then counts only that test and may not name its author. */
 export type RunListSource = Pick<
 	TestRunSummary,
+	| 'id'
 	| 'status'
 	| 'trigger'
 	| 'selection'
@@ -41,6 +43,8 @@ interface RunListChip {
 	isBranch: boolean;
 	/** Set on the branch a comparison ran against, read "vs main". */
 	isComparedBranch?: boolean;
+	/** Set on the runs the test schedule started. */
+	isSchedule?: boolean;
 }
 
 interface RunListItemView {
@@ -51,6 +55,10 @@ interface RunListItemView {
 	progress: number | null;
 	chips: RunListChip[];
 	statusTooltip: { status: string; startedBy: string };
+	/** Who started the run, shown while it is active. */
+	activeStarter: string | null;
+	/** Where the run waits in the queue, from 1, null once it runs. */
+	queuePosition: number | null;
 }
 
 export interface RunListContext {
@@ -60,6 +68,8 @@ export interface RunListContext {
 	suiteTestPaths?: string[];
 	/** Names every run after this test, in the history of one test where each run counts only that test. */
 	testPath?: string;
+	/** The queued runs of the project in the order they start. */
+	queuedRunIds?: string[];
 }
 
 export function RunListItem({
@@ -99,7 +109,11 @@ export function RunListItem({
 				}
 			>
 				<span className='mt-px flex shrink-0'>
-					<ToneIcon tone={view.tone} isLabelled />
+					{view.queuePosition === null ? (
+						<ToneIcon tone={view.tone} isLabelled />
+					) : (
+						<Clock className='size-3.5 shrink-0 text-muted-foreground' aria-label='Queued' />
+					)}
 				</span>
 			</SimpleTooltip>
 			<span className='flex min-w-0 flex-1 flex-col gap-1'>
@@ -122,6 +136,11 @@ export function RunListItem({
 					{view.chips.map((chip) => (
 						<RunChip key={chip.label} chip={chip} />
 					))}
+					{view.activeStarter && (
+						<span className='truncate text-[11px] leading-4 text-muted-foreground'>
+							{view.activeStarter}
+						</span>
+					)}
 					{isOutdated && (
 						<SimpleTooltip content='This run tested an older version of the test'>
 							<span className='inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 text-[10.5px] leading-4 text-muted-foreground'>
@@ -147,17 +166,20 @@ export function RunListItem({
 /** How the Recent runs list shows a run, judged on the user's changes for a comparison and on its best model. */
 export function describeRunListItem(run: RunListSource, context: RunListContext): RunListItemView {
 	const tone = getRunListTone(run);
+	const queuePosition = findQueuePosition(run, context.queuedRunIds);
 	return {
 		tone,
 		scope: context.testPath
 			? describeTestPath(context.testPath)
 			: describeRunTests(run.selection ?? [], context.suiteTestPaths),
-		result: describeRunResult(run, tone, context.mainBranch),
-		progress: tone === 'pending' ? run.completedAttempts / Math.max(run.totalAttempts, 1) : null,
+		result: queuePosition ? describeQueuePosition(queuePosition) : describeRunResult(run, tone, context.mainBranch),
+		progress: run.status === 'running' ? run.completedAttempts / Math.max(run.totalAttempts, 1) : null,
 		chips: listRunChips(run, context.mainBranch),
+		activeStarter: isActiveRun(run) && run.trigger !== 'scheduled' ? run.triggeredByName : null,
+		queuePosition,
 		statusTooltip: {
-			status: run.status === 'failed' && run.errorMessage ? `Error: ${run.errorMessage}` : TONE_LABELS[tone],
-			startedBy: [run.triggeredByName, getTimeAgo(new Date(run.createdAt).getTime()).humanReadable]
+			status: describeRunStatus(run, tone),
+			startedBy: [describeRunStarter(run), getTimeAgo(new Date(run.createdAt).getTime()).humanReadable]
 				.filter(Boolean)
 				.join(' · '),
 		},
@@ -190,6 +212,7 @@ function RunChip({ chip }: { chip: RunListChip }) {
 		<span className='inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 text-[10.5px] leading-4 text-muted-foreground'>
 			{chip.isComparedBranch && 'vs'}
 			{chip.isBranch && <GitBranch className='size-2.5' />}
+			{chip.isSchedule && <CalendarClock className='size-2.5' />}
 			<span className={cn(chip.isBranch && 'font-mono text-[10px] text-foreground')}>{chip.label}</span>
 		</span>
 	);
@@ -215,17 +238,20 @@ function describeRunResult(run: RunListSource, tone: Tone, mainBranch: string): 
 }
 
 function describeComparisonResult(run: RunListSource, mainBranch: string): RunListItemView['result'] {
-	const before = findVariant(run, 'production');
 	const after = findVariant(run, 'draft');
-	if (!before || !after) {
-		return null;
+	const before = findVariant(run, 'production') ?? { testCount: 0, passedTests: 0 };
+	if (!after) {
+		return before.testCount === 1 ? { label: 'removed', tooltip: 'Test deleted by your changes' } : null;
 	}
 	if (after.testCount === 1) {
-		return describeSingleTestChange(before.passedTests === 1, after.passedTests === 1, mainBranch);
+		return before.testCount === 0
+			? { label: 'new', tooltip: `New test, not on ${mainBranch}` }
+			: describeSingleTestChange(before.passedTests === 1, after.passedTests === 1, mainBranch);
 	}
+	const afterCount = before.testCount === after.testCount ? '' : ` of ${after.testCount}`;
 	return {
 		label: `${before.passedTests} → ${after.passedTests}`,
-		tooltip: `${before.passedTests} of ${after.testCount} tests pass on ${mainBranch}, ${after.passedTests} with your changes`,
+		tooltip: `${before.passedTests} of ${before.testCount} tests pass on ${mainBranch}, ${after.passedTests}${afterCount} with your changes`,
 	};
 }
 
@@ -294,6 +320,9 @@ function describeSingleModelResult(run: RunListSource, tone: Tone): RunListItemV
 
 function listRunChips(run: RunListSource, mainBranch: string): RunListChip[] {
 	const chips: RunListChip[] = [describeBranchChip(run, mainBranch)];
+	if (run.trigger === 'scheduled') {
+		chips.push({ label: 'scheduled', isBranch: false, isSchedule: true });
+	}
 	const distinctModels = countDistinctModels(run.models);
 	if (distinctModels > 1) {
 		chips.push({ label: `${distinctModels} models`, isBranch: false });
@@ -308,6 +337,33 @@ function listRunChips(run: RunListSource, mainBranch: string): RunListChip[] {
 	return chips;
 }
 
+function describeRunStatus(run: RunListSource, tone: Tone): string {
+	if (run.status === 'queued') {
+		return 'Queued';
+	}
+	return run.status === 'failed' && run.errorMessage ? `Error: ${run.errorMessage}` : TONE_LABELS[tone];
+}
+
+/** The place of a queued run in the queue, from 1, or null when it is not queued. */
+function findQueuePosition(run: RunListSource, queuedRunIds: string[] = []): number | null {
+	const index = run.status === 'queued' ? queuedRunIds.indexOf(run.id) : -1;
+	return index === -1 ? null : index + 1;
+}
+
+function describeQueuePosition(position: number): RunListItemView['result'] {
+	return {
+		label: `queued #${position}`,
+		tooltip:
+			position === 1
+				? 'Starts next'
+				: `Starts after ${position - 1} other queued ${pluralize('run', position - 1)}`,
+	};
+}
+
+function describeRunStarter(run: RunListSource): string | null {
+	return run.trigger === 'scheduled' ? 'Scheduled' : run.triggeredByName;
+}
+
 function describeBranchChip(run: RunListSource, mainBranch: string): RunListChip {
 	switch (run.trigger) {
 		case 'comparison':
@@ -320,7 +376,7 @@ function describeBranchChip(run: RunListSource, mainBranch: string): RunListChip
 }
 
 /** "All tests" when the run covered every test of the current suite, so a full run reads apart from a partial one. */
-function describeRunTests(selection: string[], suiteTestPaths: string[] | undefined): string {
+export function describeRunTests(selection: string[], suiteTestPaths: string[] | undefined): string {
 	const runTestPaths = new Set(selection);
 	if (suiteTestPaths && suiteTestPaths.length > 1 && suiteTestPaths.every((path) => runTestPaths.has(path))) {
 		return 'All tests';
@@ -338,7 +394,7 @@ function describeTestPath(testPath: string): string {
 /** The user's changes for a comparison, the best model when several ran, else the tests over all their attempts. */
 function getJudgedTotals(run: RunListSource): TestTotals | null {
 	if (run.trigger === 'comparison') {
-		return findVariant(run, 'draft') ?? null;
+		return findVariant(run, 'draft') ?? findVariant(run, 'production') ?? null;
 	}
 	const totals = findVariant(run, getSingleRunVariant(run));
 	if (!totals) {

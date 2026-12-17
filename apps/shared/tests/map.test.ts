@@ -13,7 +13,6 @@ import {
 	choroplethOpacity,
 	choroplethOpacityExpression,
 	choroplethTooltipKeys,
-	choroplethValueDomain,
 	computeMapBounds,
 	describeBoundarySource,
 	indexBoundaries,
@@ -24,6 +23,7 @@ import {
 	resolveColumnName,
 	resolveMapConfig,
 	scaleBubbleRadius,
+	validateGeoJson,
 	withOpacity,
 } from '../src/map';
 import type * as displayMap from '../src/tools/display-map';
@@ -342,29 +342,6 @@ describe('choroplethOpacityExpression', () => {
 		const mid = (CHOROPLETH_MIN_OPACITY + CHOROPLETH_MAX_OPACITY) / 2;
 		expect(choroplethOpacityExpression({ min: 5, max: 5 })).toBe(mid);
 		expect(choroplethOpacityExpression(null)).toBe(mid);
-	});
-});
-
-describe('choroplethValueDomain', () => {
-	const entry = (value: number | null, region: string | null, geometry: Record<string, unknown> | null = null) => ({
-		region,
-		value,
-		geometry,
-		row: {},
-	});
-
-	it('spans the values of entries that can be shaded', () => {
-		const entries = [entry(10, 'fr'), entry(30, 'de'), entry(20, null, { type: 'Point', coordinates: [1, 2] })];
-		expect(choroplethValueDomain(entries)).toEqual({ min: 10, max: 30 });
-	});
-
-	it('excludes entries with neither a region nor a geometry so live and export scales match', () => {
-		const entries = [entry(10, 'fr'), entry(999, null)];
-		expect(choroplethValueDomain(entries)).toEqual({ min: 10, max: 10 });
-	});
-
-	it('returns null when nothing can be shaded', () => {
-		expect(choroplethValueDomain([entry(5, null), entry(null, 'fr')])).toBeNull();
 	});
 });
 
@@ -739,5 +716,45 @@ describe('indexBoundaries', () => {
 	it('does not overwrite an already-indexed key with a different property value', () => {
 		const index = indexBoundaries(boundaries, ['iso', 'name']);
 		expect(index.get('fr')).toBe(geometry);
+	});
+});
+
+describe('validateGeoJson', () => {
+	const square = {
+		type: 'Polygon',
+		coordinates: [
+			[
+				[0, 0],
+				[1, 0],
+				[1, 1],
+				[0, 0],
+			],
+		],
+	};
+
+	it('accepts features without geometry or properties, as GeoJSON allows', () => {
+		const result = validateGeoJson({
+			type: 'FeatureCollection',
+			features: [
+				{ type: 'Feature', geometry: square, properties: { code: '75' } },
+				{ type: 'Feature', geometry: null, properties: null },
+			],
+		});
+
+		expect(result).toMatchObject({ featureCount: 2, propertyKeys: ['code'] });
+	});
+
+	it('names the first feature whose geometry is broken', () => {
+		const collection = {
+			type: 'FeatureCollection',
+			features: [
+				{ type: 'Feature', geometry: square, properties: {} },
+				{ type: 'Feature', geometry: { type: 'Polygon' }, properties: {} },
+			],
+		};
+
+		expect(() => validateGeoJson(collection)).toThrow(
+			'Feature 2 is not valid GeoJSON: its geometry has no coordinates list.',
+		);
 	});
 });

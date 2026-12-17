@@ -1,16 +1,20 @@
 import '../../src/env';
 
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import s from '../../src/db/abstractSchema';
 import { db } from '../../src/db/db';
+import { softDeleteNonStarredChats } from '../../src/queries/chat.queries';
 import {
 	canUserAccessSharedChat,
 	getShareAllowedGroupIds,
 	getShareAllowedUserIds,
+	getSharedChatInfo,
 	getSharedChatRecipientUserIds,
+	listUserSharedChats,
 	replaceSharedChatAccess,
 } from '../../src/queries/shared-chat.queries';
+import { failInsertsInto } from '../helpers/in-memory-db';
 
 vi.mock('../../src/db/db', async () => {
 	const { createInMemoryDbWithInlineTransactions } = await import('../helpers/in-memory-db');
@@ -27,6 +31,7 @@ const GROUP_ID = 'group-share-group';
 const SHARE_ID = 'group-share-share';
 
 beforeAll(seed);
+beforeAll(loadLockedGroupAvailability, 30_000);
 
 afterAll(() => {
 	db.$client.close();
@@ -66,6 +71,29 @@ describe('replaceSharedChatAccess', () => {
 		const [share] = await db.select({ visibility: s.sharedChat.visibility }).from(s.sharedChat);
 		expect(share.visibility).toBe('project');
 	});
+
+	it('keeps the previous access when saving the new one fails', async () => {
+		const before = await chatShareAccess();
+		onTestFinished(failInsertsInto(db, 'shared_chat_access'));
+
+		await expect(
+			replaceSharedChatAccess(SHARE_ID, { visibility: 'specific', userIds: [OUTSIDER_ID], groupIds: [GROUP_ID] }),
+		).rejects.toThrow('disk full');
+
+		expect(await chatShareAccess()).toEqual(before);
+	});
+});
+
+describe('a shared chat its owner removed with "Delete all"', () => {
+	it('no longer resolves and leaves the shared chats of its recipients', async () => {
+		expect(await getSharedChatInfo(SHARE_ID)).toMatchObject({ chatId: 'group-share-chat' });
+		expect(await listUserSharedChats([PROJECT_ID], DIRECT_RECIPIENT_ID)).toHaveLength(1);
+
+		await softDeleteNonStarredChats(OWNER_ID);
+
+		expect(await getSharedChatInfo(SHARE_ID)).toBeNull();
+		expect(await listUserSharedChats([PROJECT_ID], DIRECT_RECIPIENT_ID)).toEqual([]);
+	});
 });
 
 async function seed() {
@@ -93,4 +121,21 @@ async function seed() {
 	await db.insert(s.sharedChat).values({ id: SHARE_ID, chatId: 'group-share-chat', visibility: 'specific' });
 	await db.insert(s.sharedChatAccess).values({ sharedChatId: SHARE_ID, userId: DIRECT_RECIPIENT_ID });
 	await db.insert(s.sharedChatGroupAccess).values({ sharedChatId: SHARE_ID, groupId: GROUP_ID });
+}
+
+/**
+ * The access checks import the user group availability on first use, which loads much of the app. Loading it here
+ * keeps that cold import out of the time limit of the first test.
+ */
+async function loadLockedGroupAvailability() {
+	await import('../../src/services/user-group-availability.service');
+}
+
+async function chatShareAccess() {
+	const [share] = await db.select({ visibility: s.sharedChat.visibility }).from(s.sharedChat);
+	return {
+		visibility: share.visibility,
+		userIds: await getShareAllowedUserIds(SHARE_ID),
+		groupIds: await getShareAllowedGroupIds(SHARE_ID),
+	};
 }

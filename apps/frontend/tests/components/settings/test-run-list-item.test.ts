@@ -23,6 +23,44 @@ describe('describeRunListItem', () => {
 		});
 	});
 
+	it('marks a run the schedule started, which no user did', () => {
+		const view = describeRunListItem(
+			run({ trigger: 'scheduled', production: totals({ testCount: 3, passedTests: 3 }) }),
+			CONTEXT,
+		);
+
+		expect(view.chips).toEqual([
+			{ label: 'master', isBranch: true },
+			{ label: 'scheduled', isBranch: false, isSchedule: true },
+		]);
+		expect(view.statusTooltip.startedBy).toMatch(/^Scheduled · /);
+	});
+
+	it.each([
+		{ status: 'running' as const, queuePosition: null, result: { label: '25%' }, activeStarter: 'Marie' },
+		{ status: 'queued' as const, queuePosition: 2, result: { label: 'queued #2' }, activeStarter: 'Marie' },
+		{ status: 'completed' as const, queuePosition: null, result: { label: '0/3' }, activeStarter: null },
+	])('names who started a $status run while it is active, and where it waits', (expected) => {
+		const view = describeRunListItem(
+			{
+				...run({
+					status: expected.status,
+					completedAttempts: 1,
+					totalAttempts: 4,
+					production: totals({ testCount: 3, passedTests: 0 }),
+				}),
+				triggeredByName: 'Marie',
+			},
+			{ ...CONTEXT, queuedRunIds: ['run-0', 'run-1'] },
+		);
+
+		expect(view).toMatchObject({
+			queuePosition: expected.queuePosition,
+			result: expected.result,
+			activeStarter: expected.activeStarter,
+		});
+	});
+
 	it('names a single test and leaves its result to the icon', () => {
 		const view = describeRunListItem(
 			run({ selection: ['revenue.yml'], production: totals({ testCount: 1, passedTests: 1 }) }),
@@ -101,6 +139,31 @@ describe('describeRunListItem', () => {
 			tooltip: '3 of 3 tests pass on master, 1 with your changes',
 		});
 		expect(view.chips).toEqual([{ label: 'master', isBranch: true, isComparedBranch: true }]);
+	});
+
+	it('counts the tests the changes add on their side only', () => {
+		const view = describeRunListItem(
+			run({
+				trigger: 'comparison',
+				production: totals({ testCount: 2, passedTests: 2 }),
+				draft: totals({ testCount: 3, passedTests: 3 }),
+			}),
+			CONTEXT,
+		);
+
+		expect(view.result?.tooltip).toBe('2 of 2 tests pass on master, 3 of 3 with your changes');
+	});
+
+	it.each([
+		['draft' as const, { label: 'new', tooltip: 'New test, not on master' }],
+		['production' as const, { label: 'removed', tooltip: 'Test deleted by your changes' }],
+	])('calls a single compared test the changes add or delete by the only side it ran on (%s)', (side, result) => {
+		const view = describeRunListItem(
+			run({ trigger: 'comparison', selection: ['margin.yml'], [side]: totals({ testCount: 1, passedTests: 1 }) }),
+			CONTEXT,
+		);
+
+		expect(view.result).toEqual(result);
 	});
 
 	it.each([

@@ -5,6 +5,8 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { TEST_STRIPE_CONFIG, TEST_STRIPE_ENV } from '../helpers/stripe-config';
+
 const contextSources = ['local', 'git', 'api'] as const;
 const cloudCompatibleContextSources = ['local', 'api'] as const;
 const gitCloudError = 'NAO_CONTEXT_SOURCE=git cannot be set when NAO_MODE=cloud.';
@@ -33,6 +35,23 @@ describe('NAO_CONTEXT_SOURCE', () => {
 	});
 });
 
+describe('NAO_PROJECT_PATHS', () => {
+	const cloudError = 'NAO_PROJECT_PATHS and NAO_MODE=cloud cannot be set at the same time.';
+
+	it.each([
+		{ mode: 'cloud', status: 1 },
+		{ mode: 'self-hosted', status: 0 },
+	])('exits with $status in $mode mode', ({ mode, status }) => {
+		const result = loadEnvWithOverrides({
+			NAO_MODE: mode,
+			NAO_PROJECT_PATHS: '/app/projects/sales, /app/projects/finance',
+		});
+
+		expect(result.status).toBe(status);
+		expect(result.stderr.includes(cloudError)).toBe(status === 1);
+	});
+});
+
 describe('cloud billing environment', () => {
 	it('is disabled by default', () => {
 		expect(loadEnvWithOverrides({ NAO_MODE: 'cloud' }).status).toBe(0);
@@ -45,19 +64,25 @@ describe('cloud billing environment', () => {
 		});
 
 		expect(result.status).toBe(1);
-		for (const variable of [
-			'STRIPE_SECRET_KEY',
-			'STRIPE_WEBHOOK_SECRET',
-			'STRIPE_CLOUD_PRODUCT_ID',
-			'STRIPE_CLOUD_TRIAL_PRODUCT_ID',
-			'STRIPE_CLOUD_TRIAL_PRICE_LOOKUP_KEY',
-			'STRIPE_CLOUD_MONTHLY_PRICE_LOOKUP_KEY',
-			'STRIPE_CLOUD_YEARLY_PRICE_LOOKUP_KEY',
-			'STRIPE_CREDIT_PRODUCT_ID',
-			'STRIPE_CREDIT_PLATFORM_FEE_PRODUCT_ID',
-		]) {
+		for (const variable of ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_CONFIG']) {
 			expect(result.stderr).toContain(`${variable} is required when cloud billing is enabled`);
 		}
+	});
+
+	it.each([
+		{ config: '{not json', error: 'STRIPE_CONFIG must be valid JSON' },
+		{
+			config: JSON.stringify({
+				...TEST_STRIPE_CONFIG,
+				products: { ...TEST_STRIPE_CONFIG.products, team: undefined },
+			}),
+			error: 'STRIPE_CONFIG.products.team:',
+		},
+	])('rejects an invalid STRIPE_CONFIG with "$error"', ({ config, error }) => {
+		const result = loadEnvWithOverrides({ NAO_MODE: 'cloud', STRIPE_CONFIG: config });
+
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain(error);
 	});
 
 	it('remains inactive in self-hosted mode', () => {
@@ -73,15 +98,7 @@ describe('cloud billing environment', () => {
 		const result = loadEnvWithOverrides({
 			CLOUD_BILLING_ENABLED: 'true',
 			NAO_MODE: 'cloud',
-			STRIPE_CLOUD_PRODUCT_ID: 'prod_cloud',
-			STRIPE_CLOUD_TRIAL_PRODUCT_ID: 'prod_cloud_trial',
-			STRIPE_CLOUD_TRIAL_PRICE_LOOKUP_KEY: 'nao_trial',
-			STRIPE_CLOUD_MONTHLY_PRICE_LOOKUP_KEY: 'nao_cloud_monthly_v2',
-			STRIPE_CLOUD_YEARLY_PRICE_LOOKUP_KEY: 'yearly_sub',
-			STRIPE_CREDIT_PRODUCT_ID: 'prod_credits',
-			STRIPE_CREDIT_PLATFORM_FEE_PRODUCT_ID: 'prod_platform_fee',
-			STRIPE_SECRET_KEY: 'sk_test_sandbox',
-			STRIPE_WEBHOOK_SECRET: 'whsec_sandbox',
+			...TEST_STRIPE_ENV,
 		});
 
 		expect(result.status).toBe(0);

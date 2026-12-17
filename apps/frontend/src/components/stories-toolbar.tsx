@@ -1,6 +1,6 @@
 import { LayoutGrid, List, ListChecks, X } from 'lucide-react';
 import type { ReactNode } from 'react';
-import type { StoryPanelDisplayMode } from '@nao/shared/types';
+import type { StoryCreationSource, StoryPanelDisplayMode } from '@nao/shared/types';
 import type { SortState, StoriesFilters } from '@/lib/stories-page';
 import { SearchBar } from '@/components/search-bar';
 import { StoriesActiveFilters, StoriesFiltersMenu, TOOLBAR_BUTTON_CLASS } from '@/components/stories-filters-menu';
@@ -18,6 +18,8 @@ export function StoriesToolbar({
 	onFiltersChange,
 	showArchived,
 	onShowArchivedChange,
+	hasBoardFiles,
+	creationSources,
 	sort,
 	onSortChange,
 	displayMode,
@@ -33,6 +35,8 @@ export function StoriesToolbar({
 	onFiltersChange: (filters: StoriesFilters) => void;
 	showArchived: boolean;
 	onShowArchivedChange: (value: boolean) => void;
+	hasBoardFiles?: boolean;
+	creationSources?: Set<StoryCreationSource>;
 	sort: SortState;
 	onSortChange: (next: SortState) => void;
 	displayMode: StoryPanelDisplayMode;
@@ -56,7 +60,7 @@ export function StoriesToolbar({
 					focusShortcutKey='/'
 					className='basis-full sm:basis-0 sm:flex-1'
 				/>
-				<StoriesFiltersMenu {...filterProps} />
+				<StoriesFiltersMenu {...filterProps} hasBoardFiles={hasBoardFiles} creationSources={creationSources} />
 				<StoriesSortMenu value={sort} onChange={onSortChange} />
 				{!isViewer && <SelectionToggle active={selectionActive} onToggle={onToggleSelection} />}
 				<DisplayModeToggle value={displayMode} onChange={onDisplayModeChange} />

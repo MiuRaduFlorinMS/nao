@@ -22,6 +22,16 @@ describe.each([Dialect.Sqlite, Dialect.Postgres])('validateAppDbQuery (%s)', (di
 		expect((await validateAppDbQuery("UPDATE v_messages SET title = 'x'", dialect)).ok).toBe(false);
 	});
 
+	it.each([
+		['a string literal', "SELECT '\\' AS marker FROM v_project"],
+		['a LIKE pattern', "SELECT chat_id FROM v_messages WHERE text LIKE '%\\_%'"],
+		['a quoted identifier', 'SELECT chat_id AS "a\\b" FROM v_messages'],
+	])('rejects a backslash in %s', async (_name, sql) => {
+		const res = await validateAppDbQuery(sql, dialect);
+		expect(res.ok).toBe(false);
+		expect(res.reason).toContain('Backslashes are not supported');
+	});
+
 	it('rejects a base table (not a view)', async () => {
 		const res = await validateAppDbQuery('SELECT * FROM chat', dialect);
 		expect(res.ok).toBe(false);
@@ -115,7 +125,6 @@ describe('validateAppDbQuery postgres syntax', () => {
 			"WITH query_to_xml(a) AS (SELECT 1) SELECT query_to_xml('select 1', true, true, '') FROM v_project",
 			'query_to_xml',
 		],
-		['SELECT pg_sleep/* outer /* inner */ tail */(1) FROM v_project', 'pg_sleep'],
 	])('rejects a function call outside the allowlist: %s', async (sql, functionName) => {
 		const res = await validateAppDbQuery(sql, Dialect.Postgres);
 		expect(res.ok).toBe(false);
@@ -126,7 +135,8 @@ describe('validateAppDbQuery postgres syntax', () => {
 		["SELECT E'\\'', query_to_xml('select 1', true, true, '') FROM v_project --'"],
 		['SELECT $$x$$ FROM v_project'],
 		["SELECT 'unterminated FROM v_project"],
-	])('rejects literals the function check cannot read exactly: %s', async (sql) => {
+		['SELECT pg_sleep/* outer /* inner */ tail */(1) FROM v_project'],
+	])('rejects SQL the function check cannot read exactly: %s', async (sql) => {
 		expect((await validateAppDbQuery(sql, Dialect.Postgres)).ok).toBe(false);
 	});
 

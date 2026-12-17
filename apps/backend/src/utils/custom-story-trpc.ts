@@ -1,4 +1,6 @@
+import { MAX_SOURCE_LENGTH } from '@nao/shared/readable-source';
 import { STORY_FILTER_ID_REGEX } from '@nao/shared/sql-template';
+import { MAX_STORY_IMAGES_PER_REQUEST } from '@nao/shared/story-image';
 import { STORY_LLM_MAX_OUTPUT_TOKENS, type StoryModelRequest } from '@nao/shared/story-models';
 import { STORY_QUERY_PARAM_VALUE_REGEX, type StoryQueryInputs } from '@nao/shared/story-query-inputs';
 import { TRPCError } from '@trpc/server';
@@ -24,16 +26,20 @@ export const storySnapshotHtml = z
 		message: `The story snapshot exceeds ${MAX_STORY_SNAPSHOT_BYTES / 1024 / 1024} MB.`,
 	});
 
-export const STANDALONE_QUERY_SQL_UNAVAILABLE =
-	'This story keeps the rows of its queries but not their SQL. Edit it in a chat to work on its queries.';
-
 export const STANDALONE_SQL_UNAVAILABLE = 'Only stories built in a chat can run their own SQL.';
+
+export const requestedStoryImages = z
+	.array(z.string().min(1).max(MAX_SOURCE_LENGTH))
+	.min(1)
+	.max(MAX_STORY_IMAGES_PER_REQUEST);
 
 export const storyStateChange = z.object({
 	key: z.string(),
 	value: z.unknown(),
 	shared: z.boolean(),
 });
+
+export const mapBoundaryKey = z.string().min(1).max(64);
 
 const MAX_FILTER_TEXT_LENGTH = 1_000;
 const MAX_FILTER_LIST_LENGTH = 500;

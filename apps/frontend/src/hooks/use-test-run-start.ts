@@ -1,13 +1,16 @@
+import { pluralize } from '@nao/shared';
 import { fromExplorerTestPath } from '@nao/shared/test-paths';
 import { useMutation } from '@tanstack/react-query';
 import { useSyncExternalStore } from 'react';
 
 import type { TrpcRouter } from '@nao/backend/trpc';
 import type { inferRouterInputs } from '@trpc/server';
-import type { DraftContext, TestRunSummary } from '@/components/settings/test-run-types';
+import type { DraftContext, RunQueue } from '@/components/settings/test-run-types';
 import type { TestRunSettings } from '@/hooks/use-test-run-settings';
+import type { UpstreamTestSource } from '@/hooks/use-upstream-test-source';
 import { getMainBranch } from '@/components/settings/test-run-labels';
-import { getContextChanges } from '@/components/settings/test-run-types';
+import { countRunsAhead } from '@/components/settings/test-run-types';
+import { formatUpstreamRef, useUpstreamTestSource } from '@/hooks/use-upstream-test-source';
 import { createLocalStorage } from '@/lib/local-storage';
 import { trpc } from '@/main';
 
@@ -24,7 +27,7 @@ interface TestRunStartOptions {
 	blockedReason: string | null;
 	settings: TestRunSettings;
 	draft: DraftContext | null;
-	activeRun: TestRunSummary | undefined;
+	runQueue: RunQueue;
 	onRunStarted: (run: { id: string }) => void;
 }
 
@@ -34,29 +37,33 @@ const contextRunModeStorage = createLocalStorage<ContextRunMode>('nao-test-conte
 const contextRunModeListeners = new Set<() => void>();
 
 /**
- * Starts a run of some tests on the main branch, with the user's changes, or both side by side, as picked in the menu
- * of the compare button. Runs go to the main branch alone while the context has no changes.
+ * Starts a run of some tests on the main branch, with the changes, or both side by side, as picked in the menu of the
+ * compare button. The changes are the user's, or those of the upstream branch picked. Runs go to the main branch alone
+ * while there are no changes.
  */
 export function useTestRunStart({
 	target,
 	blockedReason,
 	settings,
 	draft,
-	activeRun,
+	runQueue,
 	onRunStarted,
 }: TestRunStartOptions) {
 	const runStart = useMutation(trpc.testRun.startRun.mutationOptions({ onSuccess: onRunStarted }));
 	const [contextRunMode] = useContextRunMode();
-	const hasContextChanges = getContextChanges(draft).length > 0;
+	const [upstream, , isCheckingUpstream] = useUpstreamTestSource();
+	const hasContextChanges = upstream !== null || (draft?.changes.length ?? 0) > 0;
 	const mode: ContextRunMode = hasContextChanges ? contextRunMode : 'production';
 	const isStarting = runStart.isPending;
 
 	return {
 		mode,
 		hasContextChanges,
+		upstream,
 		isStarting,
 		error: runStart.error?.message,
-		disabledReason: getRunDisabledReason({ activeRun, blockedReason, settings, isStarting }),
+		runsAhead: countRunsAhead(runQueue, settings.threads),
+		disabledReason: getRunDisabledReason({ blockedReason, settings, isStarting, isCheckingUpstream }),
 		run: () =>
 			runStart.mutate({
 				mode,
@@ -64,6 +71,7 @@ export function useTestRunStart({
 				models: settings.models,
 				attempts: settings.attempts,
 				threads: settings.threads,
+				upstream: mode === 'production' ? undefined : (upstream ?? undefined),
 			}),
 	};
 }
@@ -88,7 +96,7 @@ export function useTestFileRun({
 	return {
 		...testRun,
 		label: testRun.hasContextChanges
-			? describeTestFileRun(testRun.mode, getMainBranch(options.draft))
+			? describeTestFileRun(testRun.mode, getMainBranch(options.draft), describeChanges(testRun.upstream))
 			: 'Run this test',
 	};
 }
@@ -100,36 +108,45 @@ export function useContextRunMode() {
 	return [mode, setContextRunMode] as const;
 }
 
-function describeTestFileRun(mode: ContextRunMode, mainBranch: string): string {
+export function describeQueueWait(runsAhead: number): string {
+	return `Queued: starts after the ${runsAhead} ${pluralize('run', runsAhead)} ahead.`;
+}
+
+/** Names the tested changes in sentences such as "Run this test with your changes". */
+export function describeChanges(upstream: UpstreamTestSource | null): string {
+	return upstream ? formatUpstreamRef(upstream) : 'your changes';
+}
+
+function describeTestFileRun(mode: ContextRunMode, mainBranch: string, changes: string): string {
 	switch (mode) {
 		case 'compare':
 			return `Compare this test with ${mainBranch}`;
 		case 'changes':
-			return 'Run this test with your changes';
+			return `Run this test with ${changes}`;
 		case 'production':
 			return `Run this test on ${mainBranch}`;
 	}
 }
 
 function getRunDisabledReason({
-	activeRun,
 	blockedReason,
 	settings,
 	isStarting,
+	isCheckingUpstream,
 }: {
-	activeRun: TestRunSummary | undefined;
 	blockedReason: string | null;
 	settings: TestRunSettings;
 	isStarting: boolean;
+	isCheckingUpstream: boolean;
 }): string | null {
-	if (activeRun) {
-		return 'Wait for the run in progress to finish.';
-	}
 	if (blockedReason) {
 		return blockedReason;
 	}
 	if (settings.models.length === 0) {
 		return settings.isLoading ? 'Loading the models…' : 'No model is configured for tests.';
+	}
+	if (isCheckingUpstream) {
+		return 'Checking the synced repositories…';
 	}
 	return isStarting ? 'Starting the run…' : null;
 }

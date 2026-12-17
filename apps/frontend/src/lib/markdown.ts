@@ -1,5 +1,10 @@
+import 'katex/dist/katex.min.css';
+import { story } from '@nao/shared/tools';
 import { math } from '@streamdown/math';
+import { lazy } from 'react';
 import type { PluginConfig } from 'streamdown';
+
+const DbtChartsBoard = lazy(() => import('@/components/dbt-charts-board'));
 
 export interface ParsedMarkdown {
 	frontmatter: string | null;
@@ -44,6 +49,11 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdown {
 	return { frontmatter: null, label: null, body: content };
 }
 
+/** The lines the frontmatter takes, before the body starts. */
+export function countFrontmatterLines({ frontmatter }: ParsedMarkdown): number {
+	return frontmatter ? frontmatter.split('\n').length - 1 : 0;
+}
+
 export function joinMarkdownFrontmatter(frontmatter: string | null, body: string): string {
 	if (!frontmatter) {
 		return body;
@@ -54,8 +64,11 @@ export function joinMarkdownFrontmatter(frontmatter: string | null, body: string
 	return `${frontmatter}\n${body}`;
 }
 
-/** Streamdown plugins shared across all markdown surfaces (KaTeX math rendering). */
-export const markdownPlugins: PluginConfig = { math };
+/** Streamdown plugins shared across all markdown surfaces: KaTeX math, and dbt Charts boards for their fenced blocks. */
+export const markdownPlugins: PluginConfig = {
+	math,
+	renderers: [{ language: story.BOARD_LANGUAGE, component: DbtChartsBoard }],
+};
 
 function getLineContent(content: string, start: number, end: number): string {
 	const lineEnd = end > start && content[end - 1] === '\r' ? end - 1 : end;

@@ -1,5 +1,6 @@
 import * as logQueries from '../queries/log.queries';
 import type { LogLevel, LogSource } from '../types/log';
+import { redactSecrets } from './credential-redaction';
 import { scheduleTask } from './schedule-task';
 
 interface LogOptions {
@@ -7,13 +8,7 @@ interface LogOptions {
 	projectId?: string;
 	userId?: string;
 	context?: Record<string, unknown>;
-}
-
-/** Matches credentials embedded in a URL, e.g. `https://oauth2:TOKEN@host/...` (git clone/push errors). */
-const CREDENTIALED_URL_PATTERN = /:\/\/[^/\s@]+@/g;
-
-function redactCredentialedUrls(value: string): string {
-	return value.replace(CREDENTIALED_URL_PATTERN, '://***@');
+	logToConsole?: boolean;
 }
 
 /** Extracts structured error info (name, message, stack) from unknown caught values. */
@@ -21,11 +16,11 @@ export function serializeError(error: unknown): Record<string, unknown> {
 	if (error instanceof Error) {
 		return {
 			name: error.name,
-			message: redactCredentialedUrls(error.message),
-			stack: error.stack ? redactCredentialedUrls(error.stack) : error.stack,
+			message: redactSecrets(error.message),
+			stack: error.stack ? redactSecrets(error.stack) : error.stack,
 		};
 	}
-	return { value: redactCredentialedUrls(String(error)) };
+	return { value: redactSecrets(String(error)) };
 }
 
 const MAX_CAUSE_DEPTH = 5;
@@ -38,7 +33,7 @@ export function describeError(error: unknown): string {
 	const messages: string[] = [];
 	let current: unknown = error;
 	for (let depth = 0; current !== undefined && current !== null && depth < MAX_CAUSE_DEPTH; depth++) {
-		const message = redactCredentialedUrls(getErrorLikeMessage(current));
+		const message = redactSecrets(getErrorLikeMessage(current));
 		if (!messages.includes(message)) {
 			messages.push(message);
 		}
@@ -72,9 +67,11 @@ export function redactContext(ctx: Record<string, unknown>): Record<string, unkn
 }
 
 function writeLog(level: LogLevel, message: string, opts: LogOptions): void {
-	const prefix = `[${level.toUpperCase()}] [${opts.source}]`;
-	const consoleFn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
-	consoleFn(`${prefix} ${message}`);
+	if (opts.logToConsole !== false) {
+		const prefix = `[${level.toUpperCase()}] [${opts.source}]`;
+		const consoleFn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
+		consoleFn(`${prefix} ${message}`);
+	}
 
 	const context = opts.context ? redactContext(opts.context) : undefined;
 

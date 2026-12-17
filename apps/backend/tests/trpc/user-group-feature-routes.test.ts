@@ -1,4 +1,3 @@
-import { TRPCError } from '@trpc/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createTestCaller } from '../helpers/trpc-caller';
@@ -7,6 +6,7 @@ const mocks = vi.hoisted(() => ({
 	automationsEnabled: true,
 	archiveStory: vi.fn(),
 	assertOrganizationCloudBillingAccess: vi.fn(),
+	assertProjectCloudBillingAccess: vi.fn(),
 	buildDownloadResponse: vi.fn(),
 	deleteAutomation: vi.fn(),
 	createSharedStory: vi.fn(),
@@ -119,8 +119,18 @@ vi.mock('../../src/queries/story.queries', async (importOriginal) => ({
 	listUserChatStories: mocks.listUserChatStories,
 	renameStory: mocks.renameStory,
 }));
+vi.mock('../../src/services/story-version-history', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../../src/services/story-version-history')>()),
+	withCreationSources: async <T>(stories: T[]) => stories,
+}));
 vi.mock('../../src/queries/story-folder.queries', () => ({
+	keepDeliveryRecipientsWithinShare: vi.fn(),
+	ensurePrivateRoot: vi.fn(async () => 'private-root'),
 	ensureStoryPrivate: vi.fn(),
+	getStoryFolderItem: vi.fn(async () => null),
+	resolveFolderAudience: vi.fn(async () => ({ kind: 'project' })),
+	setStoryFolder: vi.fn(),
+	withProjectFolderLock: (_projectId: string, work: () => Promise<unknown>) => work(),
 	moveStoryToFolder: mocks.moveStoryToFolder,
 	saveStoryInPrivateRoot: mocks.saveStoryInPrivateRoot,
 }));
@@ -136,8 +146,9 @@ vi.mock('../../src/services/agent', () => ({ agentService: { get: vi.fn() } }));
 vi.mock('../../src/agents/profiles/messaging', () => ({ messagingAgent: vi.fn() }));
 vi.mock('../../src/agents/profiles/story-model', () => ({ storyModelAgent: vi.fn() }));
 vi.mock('../../src/services/cloud-billing-access.service', () => ({
+	resolveSeatedProjectRole: async (_project: unknown, _userId: string, role: unknown) => role,
 	assertOrganizationCloudBillingAccess: mocks.assertOrganizationCloudBillingAccess,
-	assertProjectCloudBillingAccess: vi.fn(),
+	assertProjectCloudBillingAccess: mocks.assertProjectCloudBillingAccess,
 }));
 vi.mock('../../src/services/live-story', () => ({
 	executeLiveQuery: vi.fn(),
@@ -165,6 +176,7 @@ import { automationRoutes } from '../../src/trpc/automation.routes';
 import { sharedStoryRoutes } from '../../src/trpc/shared-story.routes';
 import { storyRoutes } from '../../src/trpc/story.routes';
 import { router } from '../../src/trpc/trpc';
+import { HandlerError } from '../../src/utils/error';
 
 const testRouter = router({
 	automation: automationRoutes,
@@ -228,6 +240,7 @@ describe('user group feature route enforcement', () => {
 		mockEffectiveFeatures(['storyCreation']);
 		mocks.getAutomation
 			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ id: 'automation-id', accessRole: 'owner' })
 			.mockResolvedValueOnce(null)
 			.mockResolvedValueOnce(null)
 			.mockResolvedValueOnce({ id: 'automation-id', scheduledJobId: null });
@@ -247,10 +260,10 @@ describe('user group feature route enforcement', () => {
 		await expect(caller.automation.delete({ id: 'automation-id' })).resolves.toEqual({ success: true });
 		expect(mocks.resolveUserGroupAccess).not.toHaveBeenCalled();
 		expect(mocks.listAutomations).toHaveBeenCalledWith('project-id', 'user-id');
-		expect(mocks.getAutomation).toHaveBeenCalledWith('project-id', 'user-id', 'automation-id');
+		expect(mocks.getAutomation).toHaveBeenCalledWith('project-id', 'user-id', 'automation-id', 'viewer');
+		expect(mocks.getAutomation).toHaveBeenCalledWith('project-id', 'user-id', 'automation-id', 'editor');
 		expect(mocks.updateAutomation).toHaveBeenCalledWith(
 			'project-id',
-			'user-id',
 			'automation-id',
 			expect.objectContaining({ title: 'Existing Automation', prompt: 'Updated prompt' }),
 		);
@@ -258,8 +271,8 @@ describe('user group feature route enforcement', () => {
 	});
 
 	it('requires billing access to enable an Automation but allows disabling', async () => {
-		mocks.assertOrganizationCloudBillingAccess.mockRejectedValueOnce(
-			new TRPCError({ code: 'FORBIDDEN', message: 'Cloud billing access is restricted' }),
+		mocks.assertProjectCloudBillingAccess.mockRejectedValueOnce(
+			new HandlerError('FORBIDDEN', 'Cloud billing access is restricted'),
 		);
 
 		await expect(caller.automation.setEnabled({ id: 'automation-id', enabled: false })).resolves.toBeNull();
@@ -272,13 +285,13 @@ describe('user group feature route enforcement', () => {
 				enabled: false,
 			}),
 		).resolves.toBeNull();
-		expect(mocks.assertOrganizationCloudBillingAccess).not.toHaveBeenCalled();
+		expect(mocks.assertProjectCloudBillingAccess).not.toHaveBeenCalled();
 
 		await expect(caller.automation.setEnabled({ id: 'automation-id', enabled: true })).rejects.toMatchObject({
 			code: 'FORBIDDEN',
 			message: 'Cloud billing access is restricted',
 		});
-		expect(mocks.assertOrganizationCloudBillingAccess).toHaveBeenCalledWith('org-id');
+		expect(mocks.assertProjectCloudBillingAccess).toHaveBeenCalledWith('project-id', 'user-id');
 	});
 
 	it('preserves the Automation beta check before the creation grant', async () => {
@@ -420,6 +433,7 @@ describe('user group feature route enforcement', () => {
 			'# Latest version',
 			true,
 			'* * * * *',
+			{ viewerUserId: 'user-id' },
 		);
 		expect(mocks.buildDownloadResponse).toHaveBeenCalledWith(
 			'html',
