@@ -221,6 +221,18 @@ describe('license.service', () => {
 		expect(fetch).not.toHaveBeenCalled();
 	});
 
+	it('skips the startup ping when tracking is disabled', async () => {
+		process.env.MODE = 'prod';
+		process.env.POSTHOG_DISABLED = 'true';
+		__reloadEnvForTesting();
+		const fetch = vi.fn(async () => new Response(null, { status: 201 }));
+		vi.stubGlobal('fetch', fetch);
+
+		await pingLicensesServer();
+
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
 	it('includes instance configuration in the startup ping additional info', async () => {
 		const fetch = vi.fn(async () => new Response(null, { status: 201 }));
 		process.env.MODE = 'prod';

@@ -10,6 +10,9 @@ interface ErrorReport {
 }
 
 export async function sendErrorReport({ message, stack, pageUrl }: ErrorReport): Promise<boolean> {
+	if (env.POSTHOG_DISABLED) {
+		return false;
+	}
 	try {
 		const response = await fetch(LICENSES_ERROR_INGEST_URL, {
 			method: 'POST',

@@ -42,6 +42,16 @@ describe('sendErrorReport', () => {
 		});
 	});
 
+	it('does not send reports when tracking is disabled', async () => {
+		process.env.POSTHOG_DISABLED = 'true';
+		__reloadEnvForTesting();
+		const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 202 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		expect(await sendErrorReport(createErrorReport())).toBe(false);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it('sends cloud reports without authorization', async () => {
 		setCloudEnv();
 		const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 202 }));
