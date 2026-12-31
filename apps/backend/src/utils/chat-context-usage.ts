@@ -36,7 +36,7 @@ export async function getChatContextUsage(opts: {
 	const semanticLayerMode = project?.path
 		? resolveSemanticLayerMode(project.path, agentSettings, userGroupAccess.semanticLayerModeOverride)
 		: null;
-	const tools = getTools(agentSettings, undefined, { semanticLayerMode });
+	const tools = getTools(agentSettings, undefined, { projectId, semanticLayerMode });
 	const [messages, toolTokens, contextWindow, cost] = await Promise.all([
 		getChatAsModelMessages({ ...opts, projectId, tools }),
 		tokenCounter.estimateTools(tools),

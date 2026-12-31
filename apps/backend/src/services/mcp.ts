@@ -16,7 +16,7 @@ import Ajv2020 from 'ajv/dist/2020';
 import { createHash } from 'crypto';
 import { Effect } from 'effect';
 import { existsSync, watch } from 'fs';
-import { mkdir, readdir, readFile, unlink, writeFile } from 'fs/promises';
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises';
 import { GoogleAuth, type IdTokenClient } from 'google-auth-library';
 import { createRuntime, type Runtime, ServerDefinition } from 'mcporter';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
@@ -39,6 +39,12 @@ import { logger } from '../utils/logger';
 import { replaceEnvVars } from '../utils/utils';
 import { getValidAccessToken, isOAuthServer, isUnauthorizedError, McpAuthRequiredError, mcpFetch } from './mcp-oauth';
 import { buildMcpOpenApiDocument, extractToolsFromOpenApi, type McpToolDefinition } from './mcp-openapi';
+import {
+	guardMetaAdsWriteCall,
+	isMetaAdsWriteServer,
+	MetaAdsWriteGuardError,
+	parseMetaWriteScope,
+} from './meta-ads-write-guard';
 
 const HTTP_TRANSPORTS = ['streamable-http', 'sse', 'http'];
 const MCPS_DIR = ['agent', 'mcps'];
@@ -92,6 +98,10 @@ interface ProjectMcpState {
 	httpPool: Map<string, PooledHttpClient[]>;
 	/** Bumped whenever the pool is cleared, so a client checked out before that is closed instead of returned. */
 	httpPoolGeneration: number;
+	/** Fingerprint (`mtime:size|sha256(envVars)`) of the last loaded config, for cross-instance refresh detection. */
+	configFingerprint: string | null;
+	/** Deduplicates concurrent auto-reloads when config/envVars change across Cloud Run instances. */
+	refreshPromise: Promise<void> | null;
 }
 
 /** Thrown when `mcp_call` arguments do not match the target tool's discovered input schema. */
@@ -205,6 +215,30 @@ function resolveConfigEnvVars(value: unknown, envVars: Record<string, string>): 
 		);
 	}
 	return value;
+}
+
+/** Deterministic SHA-256 digest of a project's env vars without retaining secret values in memory. */
+function hashEnvVars(envVars: Record<string, string>): string {
+	const hash = createHash('sha256');
+	for (const key of Object.keys(envVars).sort()) {
+		hash.update(key);
+		hash.update('=');
+		hash.update(envVars[key] ?? '');
+		hash.update('\0');
+	}
+	return hash.digest('hex');
+}
+
+async function readFileStatToken(filePath: string): Promise<string> {
+	if (!filePath) {
+		return 'missing';
+	}
+	try {
+		const info = await stat(filePath);
+		return `${info.mtimeMs}:${info.size}`;
+	} catch {
+		return 'missing';
+	}
 }
 
 function buildHttpPoolKey(
@@ -407,6 +441,7 @@ export class McpService {
 			this._activeProjectId = projectId;
 			if (state.initPromise) {
 				await state.initPromise;
+				await this._ensureFreshConfig(state);
 				return state;
 			}
 		} else {
@@ -712,24 +747,37 @@ export class McpService {
 		await this._validateArgs(server, tool, args, state);
 
 		try {
-			if (config.auth?.type === 'gcp-id-token') {
-				return await this._callToolGcpAuth({ server, tool, args, config, signal, state });
-			}
-			if (await this._ensureOAuthFlag(server, config, state)) {
-				return await this._callToolOAuth({ projectId, userId, server, tool, args, config, signal, state });
-			}
-			if (isCloud) {
-				return await this._withPublicHttpClient(
-					server,
-					config,
-					(client) => client.callTool({ name: tool, arguments: args }, undefined, { signal }),
-					state,
-					{ userId, signal, hasSideEffects: true },
-				);
-			}
-			return await this._callToolMcporter(server, tool, args, signal, state);
+			const effectiveArgs = await this._applyMetaAdsWriteGuard({
+				projectId,
+				userId,
+				server,
+				tool,
+				args,
+				config,
+				signal,
+				state,
+			});
+			return await this._dispatchToolCall({
+				projectId,
+				userId,
+				server,
+				tool,
+				args: effectiveArgs,
+				config,
+				signal,
+				state,
+				hasSideEffects: true,
+			});
 		} catch (error) {
 			if (error instanceof McpAuthRequiredError || signal?.aborted) {
+				throw error;
+			}
+			if (error instanceof MetaAdsWriteGuardError) {
+				logger.warn(`Meta Ads write guardrail blocked: ${server}/${tool}`, {
+					source: 'tool',
+					projectId,
+					context: { server, tool, reason: error.reason },
+				});
 				throw error;
 			}
 			logger.error(`MCP tool call failed: ${server}/${tool}`, {
@@ -739,6 +787,107 @@ export class McpService {
 			});
 			throw error;
 		}
+	}
+
+	private async _dispatchToolCall(opts: {
+		projectId: string;
+		userId: string;
+		server: string;
+		tool: string;
+		args: Record<string, unknown>;
+		config: McpServerConfig;
+		signal?: AbortSignal;
+		state: ProjectMcpState;
+		hasSideEffects: boolean;
+	}): Promise<unknown> {
+		const { projectId, userId, server, tool, args, config, signal, state, hasSideEffects } = opts;
+		if (config.auth?.type === 'gcp-id-token') {
+			return this._callToolGcpAuth({ server, tool, args, config, signal, state, hasSideEffects });
+		}
+		if (await this._ensureOAuthFlag(server, config, state)) {
+			return this._callToolOAuth({
+				projectId,
+				userId,
+				server,
+				tool,
+				args,
+				config,
+				signal,
+				state,
+				hasSideEffects,
+			});
+		}
+		if (isCloud) {
+			return this._withPublicHttpClient(
+				server,
+				config,
+				(client) => client.callTool({ name: tool, arguments: args }, undefined, { signal }),
+				state,
+				{ userId, signal, hasSideEffects },
+			);
+		}
+		return this._callToolMcporter(server, tool, args, signal, state);
+	}
+
+	private async _applyMetaAdsWriteGuard(opts: {
+		projectId: string;
+		userId: string;
+		server: string;
+		tool: string;
+		args: Record<string, unknown>;
+		config: McpServerConfig;
+		signal?: AbortSignal;
+		state: ProjectMcpState;
+	}): Promise<Record<string, unknown>> {
+		const { projectId, userId, server, tool, args, config, signal, state } = opts;
+		if (!isMetaAdsWriteServer(server, config)) {
+			return args;
+		}
+
+		const projectEnvVars = await getEnvVars(projectId);
+		const scope = parseMetaWriteScope(projectEnvVars, { isCloud, processEnv: process.env });
+
+		return guardMetaAdsWriteCall({
+			tool,
+			args,
+			scope,
+			fetchDrafts: (adAccountId, objectIds, conversationId) =>
+				this._dispatchToolCall({
+					projectId,
+					userId,
+					server,
+					tool: 'ads_get_ad_entities',
+					args: {
+						ad_account_id: adAccountId,
+						object_state: 'draft',
+						object_ids: objectIds,
+						client_conversation_id: conversationId,
+					},
+					config,
+					signal,
+					state,
+					hasSideEffects: false,
+				}),
+			fetchLiveEntities: (adAccountId, level, objectIds, fields, conversationId) =>
+				this._dispatchToolCall({
+					projectId,
+					userId,
+					server,
+					tool: 'ads_get_ad_entities',
+					args: {
+						ad_account_id: adAccountId,
+						object_state: 'live',
+						level,
+						object_ids: objectIds,
+						fields,
+						client_conversation_id: conversationId,
+					},
+					config,
+					signal,
+					state,
+					hasSideEffects: false,
+				}),
+		});
 	}
 
 	private _createProjectState(projectId: string | null): ProjectMcpState {
@@ -759,6 +908,8 @@ export class McpService {
 			preferredTransport: new Map(),
 			httpPool: new Map(),
 			httpPoolGeneration: 0,
+			configFingerprint: null,
+			refreshPromise: null,
 		};
 		state.debouncedReload = debounce(() => {
 			void this._reloadAndDiscover(state);
@@ -858,8 +1009,9 @@ export class McpService {
 		config: McpServerConfig;
 		signal?: AbortSignal;
 		state: ProjectMcpState;
+		hasSideEffects?: boolean;
 	}): Promise<unknown> {
-		const { projectId, userId, server, tool, args, config, signal, state } = opts;
+		const { projectId, userId, server, tool, args, config, signal, state, hasSideEffects = true } = opts;
 		const url = config.url!.toString();
 		const token = await getValidAccessToken({
 			userId,
@@ -879,7 +1031,7 @@ export class McpService {
 				this._httpHeaders(config, token),
 				(client) => client.callTool({ name: tool, arguments: args }, undefined, { signal }),
 				state,
-				{ userId, signal, hasSideEffects: true },
+				{ userId, signal, hasSideEffects },
 			);
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -897,8 +1049,9 @@ export class McpService {
 		config: McpServerConfig;
 		signal?: AbortSignal;
 		state: ProjectMcpState;
+		hasSideEffects?: boolean;
 	}): Promise<unknown> {
-		const { server, tool, args, config, signal, state } = opts;
+		const { server, tool, args, config, signal, state, hasSideEffects = true } = opts;
 		const token = await this._fetchGcpIdToken(this._gcpAudience(config));
 		return this._withHttpClient(
 			server,
@@ -906,7 +1059,7 @@ export class McpService {
 			this._httpHeaders(config, token),
 			(client) => client.callTool({ name: tool, arguments: args }, undefined, { signal }),
 			state,
-			{ signal, hasSideEffects: true },
+			{ signal, hasSideEffects },
 		);
 	}
 
@@ -1061,6 +1214,45 @@ export class McpService {
 		this._setupFileWatcher(state);
 	}
 
+	/**
+	 * Detects config or secret updates made on another Cloud Run container (or pushed to GCS FUSE)
+	 * and transparently reloads this project's runtime and HTTP pool without redundant full spec rewrites.
+	 */
+	private async _ensureFreshConfig(state: ProjectMcpState): Promise<void> {
+		if (state.configFingerprint === null || !this._isLiveState(state)) {
+			return;
+		}
+		if (state.refreshPromise) {
+			return state.refreshPromise;
+		}
+		const currentFingerprint = await this._readCurrentFingerprint(state);
+		if (currentFingerprint === state.configFingerprint || !this._isLiveState(state)) {
+			return;
+		}
+
+		const reload = (async () => {
+			this._resetRuntime(state);
+			this._resetDiscovery(state);
+			await this._loadConfig(state);
+			await this._ensureSpecs(state);
+		})().finally(() => {
+			if (state.refreshPromise === reload) {
+				state.refreshPromise = null;
+			}
+		});
+		state.refreshPromise = reload;
+		return reload;
+	}
+
+	private async _readCurrentFingerprint(state: ProjectMcpState): Promise<string> {
+		const fileToken = await readFileStatToken(state.mcpJsonFilePath);
+		if (fileToken === 'missing') {
+			return 'missing';
+		}
+		const envVars = state.projectId ? await getEnvVars(state.projectId) : {};
+		return `${fileToken}|${hashEnvVars(envVars)}`;
+	}
+
 	private async _reloadAndDiscover(state: ProjectMcpState): Promise<void> {
 		if (state.projectId && this._projects.get(state.projectId) !== state) {
 			return;
@@ -1093,16 +1285,23 @@ export class McpService {
 		if (!state.mcpJsonFilePath || !existsSync(state.mcpJsonFilePath)) {
 			state.mcpServers = {};
 			state.configError = null;
+			state.configFingerprint = 'missing';
 			return;
 		}
 
+		let loadedFingerprint: string | null = null;
 		try {
-			const fileContent = await readFile(state.mcpJsonFilePath, 'utf8');
-			const envVars = state.projectId ? await getEnvVars(state.projectId) : {};
+			const [fileContent, fileToken, envVars] = await Promise.all([
+				readFile(state.mcpJsonFilePath, 'utf8'),
+				readFileStatToken(state.mcpJsonFilePath),
+				state.projectId ? getEnvVars(state.projectId) : Promise.resolve<Record<string, string>>({}),
+			]);
+			loadedFingerprint = `${fileToken}|${hashEnvVars(envVars)}`;
 			const resolved = resolveConfigEnvVars(JSON.parse(fileContent), envVars);
 			const parsed = mcpJsonSchema.parse(resolved);
 			state.mcpServers = parsed.mcpServers;
 			state.configError = null;
+			state.configFingerprint = loadedFingerprint;
 		} catch (error) {
 			state.configError = this._formatConfigError(error);
 			logger.error(`MCP config parse failed: ${state.mcpJsonFilePath}`, {
@@ -1111,6 +1310,7 @@ export class McpService {
 				context: { error: String(error) },
 			});
 			state.mcpServers = {};
+			state.configFingerprint = loadedFingerprint ?? `${await readFileStatToken(state.mcpJsonFilePath)}|error`;
 		}
 	}
 
@@ -1756,7 +1956,7 @@ export class McpService {
 	}
 
 	private _setupFileWatcher(state: ProjectMcpState): void {
-		if (!state.mcpJsonFilePath || !existsSync(state.mcpJsonFilePath)) {
+		if (isCloud || !state.mcpJsonFilePath || !existsSync(state.mcpJsonFilePath)) {
 			return;
 		}
 
